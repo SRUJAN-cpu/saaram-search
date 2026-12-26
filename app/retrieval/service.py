@@ -1,17 +1,17 @@
 import asyncio
 from dataclasses import replace
-from urllib.parse import urlsplit
 
 from app.contracts import ErrorReply, FindReply, FindRequest
-from app.retrieval import wikipedia
+from app.retrieval import citations, wikipedia
 from app.retrieval.benchmark import BenchmarkProvider
 from app.retrieval.discovery import Discovery, SearchCandidate
 from app.retrieval.ranking import RankingConfig, rank
 from app.retrieval.tavily import TavilyProvider
-from app.retrieval.verify import Found, verify
+from app.retrieval.verify import CHECKED, Found, verify
 
-MAX_RESULTS = 5       # every result costs the reader tokens
-TITLE_CHARS = 90
+MAX_RESULTS = 3       # every result costs the reader tokens
+TITLE_CHARS = 60
+EXTRA = 4             # places kept for the second source and for citations
 
 discovery = Discovery(public=TavilyProvider(), benchmark=BenchmarkProvider())
 
@@ -32,7 +32,7 @@ async def find(request: FindRequest) -> FindReply | ErrorReply:
                 return candidates
             candidates = []
         known = {item.url for item in candidates}
-        candidates = candidates + [item for item in extra if item.url not in known]
+        extra = [item for item in citations.search(request.query) + extra if item.url not in known]
     else:
         candidates = await active.discover(request)
     if isinstance(candidates, ErrorReply):
@@ -40,6 +40,11 @@ async def find(request: FindRequest) -> FindReply | ErrorReply:
     reply = rank(request, candidates, config=config)
     if not (public or seeded):
         return reply
+    if public and extra:
+        # Scores of different sources do not compare, so both get places among those that are read.
+        added = rank(request, extra[:EXTRA], config=config).results
+        reply = FindReply(results=reply.results[:CHECKED - len(added)] + added)
+        candidates = candidates + extra
     return await checked(request, candidates, reply, keep_locked=seeded)
 
 
@@ -59,9 +64,7 @@ async def checked(request: FindRequest, candidates: list[SearchCandidate], reply
     for score, item in best[:MAX_RESULTS]:
         old = item.result
         title = old.title if len(old.title) <= TITLE_CHARS else old.title[:TITLE_CHARS - 1].rstrip() + "…"
-        host = urlsplit(old.url).hostname or ""
         results.append(old.model_copy(update={
             "title": title, "trust": item.trust(query),
-            "why": f"{'Official or primary source' if item.official(query) else host}, "
-                   f"match {min(1.0, max(0.0, score)):.2f}"}))
+            "why": f"{'Official' if item.official(query) else 'Read'}, match {min(1.0, max(0.0, score)):.2f}"}))
     return FindReply(results=results)

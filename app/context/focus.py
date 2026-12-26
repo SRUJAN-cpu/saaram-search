@@ -64,7 +64,7 @@ def terms(text: str) -> list[str]:
             if w not in STOP]
 
 
-SAME = {"birth": ("born",), "namesake": ("named",), "founded": ("established",)}
+SAME = {"birth": ("born",), "namesake": ("named",), "founded": ("established",), "indigent": ("poor",), "supplied": ("provided",), "segregated": ("separate", "segregation"), "racially": ("race",), "standings": ("ranking",)}
 MONTHS = {m: i for i, m in enumerate(
     "jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
 DATED = re.compile(r"\b(\d{4})-(\d\d)-(\d\d)\b|\b(\d{1,2}) ([A-Z][a-z]{2})[a-z]*\.?,? (\d{4})\b"
@@ -73,9 +73,41 @@ DATED = re.compile(r"\b(\d{4})-(\d\d)-(\d\d)\b|\b(\d{1,2}) ([A-Z][a-z]{2})[a-z]*
 ENDING = re.compile(r"\b(?:end|eol|support(?:ed)?|expir\w*|until|latest|last|final)\b", re.I)
 BEFORE = re.compile(r"\b(?:previous to|before|preceding|prior to) (?:the )?(?:newest|latest|most recent|current)\b", re.I)
 AS_OF = re.compile(r"\bas of ([A-Z]?\w+ \w+,? \w+|\d{4}-\d\d-\d\d)")
-BORN = re.compile(r"\bborn\b[^.]{0,80}\b1[0-9]\d\d\b|\((?:[^()]{0,40}\b)?1[0-9]\d\d ?[–-]")
+BORN = re.compile(r"\bborn\b[^.]{0,80}\b1[0-9]\d\d\b|\((?:[^()]{0,40}\b)?1[0-9]\d\d ?[–-]|"
+                  r"\b1\d\d\d ?[–-] ?(?:[A-Z][a-z]+ \d{1,2},? |\d{1,2} [A-Z][a-z]+ )(?:1\d|20)\d\d\)")
+LIFESPAN = re.compile(r"\b1\d\d\d ?[–-] ?(?:[A-Z][a-z]+ \d{1,2},? |\d{1,2} [A-Z][a-z]+ )(?:1\d|20)\d\d\)|\([^()]{0,60}\b1\d\d\d ?[–-] ?(?:[^()]{0,30}\b)?(?:1\d|20)\d\d\)|\bBorn: \d")
 FIRST = re.compile(r"\b(?:initial|first|original)\b", re.I)
 HELD = re.compile(r"\b(?:we|court)\b[^.]{0,40}\b(?:hold|holds|held|conclude)\b|\bit is (?:so ordered|unconstitutional)\b", re.I)
+
+
+EVENTS = {"found": "found(?:ed|ing)|establish", "establish": "found(?:ed|ing)|establish", "open": r"\bopen(?:ed|ing|s)\b",
+          "launch": "launch", "dedicat": "dedicat", "inaugurat": "inaugurat", "complet": "complet", "built": "built|complet"}
+
+
+def event_in(query: str) -> re.Pattern | None:
+    if not re.search(r"\b(?:year|when|date)\b", query, re.I):
+        return None
+    verb = next((EVENTS[word] for word in EVENTS if re.search(rf"\b{word}", query, re.I)), None)
+    return verb and re.compile(rf"(?:{verb})(?:[^.]|(?<=\b[a-z][a-z][a-z])\.){{0,50}}?\b1\d\d\d\b|(?:{verb})(?:[^.]|(?<=\b[a-z][a-z][a-z])\.){{0,50}}?\b20\d\d\b|"
+                               rf"\b(?:1\d|20)\d\d\b(?:[^.]|(?<=\b[a-z][a-z][a-z])\.){{0,60}}(?:{verb})", re.I)
+
+
+def first_year(pieces, query: str, event: re.Pattern | None) -> str:
+    """The year of the event itself: the earliest founding, else the year that the page repeats most."""
+    if not event:
+        return ""
+    years = Counter(year for piece in pieces for match in event.finditer(f"{piece.title}\n{piece.content}")
+                    for year in re.findall(r"\b(?:1\d|20)\d\d\b", match[0]))
+    if re.search(r"\b(?:found|establish)", query, re.I):
+        return min(years, default="")
+    top = years.most_common(2)
+    return top[0][0] if top and (len(top) == 1 or top[0][1] > top[1][1]) else ""
+
+
+def event_mark(text: str, mark: float, weights) -> float:
+    if not weights.event or not weights.event.search(text):
+        return mark
+    return mark * 1.5 + (14 if weights.since and weights.since in text else 6)
 
 
 def day_in(text: str) -> tuple[int, int, int] | None:
@@ -107,6 +139,8 @@ def as_of(query: str) -> tuple[int, int, int] | None:
     return day_in(match[1]) if match else None
 
 
+CHANGES = re.compile(r"\b(?:changes?|changed|corrections?|reallocat\w+)\b", re.I)
+REFERENCE = re.compile(r"(?:^|\n)[-\s]*(?:↑|\^ )|\bRetrieved \d{1,2} \w+ \d{4}\b")
 QUOTATION = re.compile(r'“[^”\n]+”|"[^"\n]+"')
 
 
@@ -185,6 +219,9 @@ class Weights:
     ruling: bool = False
     holding: bool = False       # the query asks for what was held
     birth: bool = False
+    standard: bool = False      # the query cites an RFC: rules there run over several sentences
+    event: re.Pattern | None = None  # "year opened": a sentence with that verb and a year
+    since: str = ""             # the first year of such a sentence, when the query asks for a founding
 
 
 def weigh(pieces, query: str) -> Weights:
@@ -214,6 +251,8 @@ def asked_by_name(text: str, weights: Weights) -> bool:
     label, _, rest = text.removeprefix("| ").partition(" | ")
     if not rest and (row := re.match(r"([A-Za-z][A-Za-z ,&’'—-]*?)\s+(?:[A-Z]{1,2}\s+)?(\$?\(?\d.*)", text)):
         label, rest = row[1], row[2]  # a PDF gives "Inventory K 1,161 1,552"
+    while re.fullmatch(r"\W*(?:\d*|[A-Z])\W*", label) and " | " in rest:  # a rank or group before the name
+        label, _, rest = rest.partition(" | ")
     words = terms(label)
     return bool(words) and all(word in weights.word for word in words) and bool(FIGURE.search(rest))
 
@@ -242,10 +281,31 @@ def days_of(texts: list[str]) -> list:
     return [day_of(text) for text in texts]
 
 
+def dated(content: str, until: tuple[int, int, int]) -> str | None:
+    """The full day of the newest entry up to that day, as YYYY-MM-DD."""
+    texts = [content[a:b] for a, b in units(content)]
+    day = max((day for day in days_of(texts) if day and day <= until), default=None)
+    return "{:04d}-{:02d}-{:02d}".format(*day) if day and day[1] and day[2] else None
+
+
 def begun(content: str, until: tuple[int, int, int]) -> bool:
     """Whether some row or line is dated up to that day by something other than an end date."""
     texts = [content[a:b] for a, b in units(content)]
     return any(day and day <= until for day in days_of(texts))
+
+
+def releases(pieces, weights: Weights) -> set[int]:
+    """The section about the release that is asked for, on a page with one section per release."""
+    if not weights.until or not weights.first:
+        return set()
+    days = {}
+    for place, piece in enumerate(pieces):
+        opening = one_line(piece.content[:120])
+        if piece.kind == "section" and START.search(opening) and (day := day_in(opening)) and day <= weights.until:
+            if not weights.marks or all(mark in opening for mark in weights.marks):
+                days[place] = day
+    order = sorted(set(days.values()), reverse=True)[weights.before:][:1]
+    return {place for place, day in days.items() if day in order}
 
 
 def up_to(texts: list[str], scores: list[float], weights: Weights) -> list[float]:
@@ -255,7 +315,7 @@ def up_to(texts: list[str], scores: list[float], weights: Weights) -> list[float
             for day, text in zip(days, texts)]
     if weights.marks and any(ok and all(m in t for m in weights.marks) for ok, t in zip(fits, texts)):
         fits = [ok and all(m in t for m in weights.marks) for ok, t in zip(fits, texts)]
-    known = sorted({day for day, ok in zip(days, fits) if ok}, reverse=True)[weights.before:][:3]
+    known = sorted({day for day, ok in zip(days, fits) if ok}, reverse=True)[weights.before:][:1 if weights.first else 3]
     if not known:
         return scores
     top = 40.0 - 3 * min(8, weights.until[0] - known[0][0])  # one part of a long list may only hold old ones
@@ -294,7 +354,7 @@ def cut(piece: Piece, chosen: str) -> Piece | None:
 
 
 def held(weights: Weights, own: bool) -> float:
-    return (2.4 if own else 1.4) if weights.holding else 1.1
+    return (3.2 if own else 1.4) if weights.holding else 1.1
 
 
 def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
@@ -310,7 +370,8 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
     # in a substantive line of the body, independently of the heading.
     heading = piece.title.rsplit(" > ", 1)[-1]
     matches = [
-        value(words, weights) if text != heading and (len(text.split()) >= 5 or FIGURE.search(text)) else 0
+        value(words, weights) if text != heading and not REFERENCE.search(text) and (
+            len(text.split()) >= 5 or FIGURE.search(text)) else 0
         for text, words in zip(texts, found)
     ] if not rows else []
     body = max(matches, default=0)
@@ -318,10 +379,13 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
     if piece.tokens <= whole_limit and not rows:
         words = [t for text in found for t in text]
         mark = value(words, weights)
+        mark = event_mark(piece.content, mark, weights)
         if weights.ruling and any(HELD.search(text) for text in texts):
             mark *= held(weights, any(OWN_WORDS.search(text) for text in texts)) if not any(SYLLABUS.match(text) for text in texts) else .5
         if len(texts) > 15 and sum(len(text.split()) < 5 for text in texts) > .7 * len(texts):
             mark *= .5  # a list of contents names everything and says nothing
+        if texts and all(REFERENCE.search(text) or not terms(text) for text in texts[-1:]):
+            mark *= .3  # a footnote names the subject and says nothing about it
         return mark + .35 * title + .5 * body, piece
 
     if rows:
@@ -354,7 +418,10 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
         best = sorted((scores[i] for i in keep), reverse=True)
         top = value([t for i in range(head) for t in found[i]], weights)
         score = 1.2 * sum(best[:1]) + .5 * sum(best[1:3]) + .5 * top
-        if piece.tokens <= (FOCUSED_TOKENS if matched else WHOLE_TOKENS) and not weights.until:
+        level = sum(scores[i] >= .8 * scores[keep[0]] for i in range(head, len(texts))) if matched else 0
+        # When most rows fit equally well, the question is about all of them.
+        if piece.tokens <= (WHOLE_TOKENS if not matched or level > .5 * (len(texts) - head)
+                            else FOCUSED_TOKENS) and not weights.until:
             return score + .35 * title, piece
     else:
         best, numbers = (-1.0, 0), [0]
@@ -366,9 +433,15 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
                 used += size[end]
                 words += found[end]
                 strongest = max(strongest, matches[end])
-                mark = value(words, weights) + .5 * strongest
+                mark = value(words, weights) + (.2 if weights.standard else .5) * strongest
+                if texts[end].rstrip().endswith(":") and end + 1 < len(texts):
+                    mark *= .7  # it stops where the explanation starts
+                if end > start and found[start] and "_" in found[start][0] and found[start][0] in weights.word:
+                    mark = mark * 1.6 + 4  # the entry that defines SOME_SETTING
                 if weights.birth and any(BORN.search(texts[i]) for i in range(start, end + 1)):
                     mark = mark * 1.3 + 4
+                if weights.event:
+                    mark = event_mark("\n".join(texts[start:end + 1]), mark, weights)
                 if weights.ruling and any(HELD.search(texts[i]) for i in range(start, end + 1)):
                     mark *= held(weights, any(OWN_WORDS.search(texts[i]) for i in range(start, end + 1)))
                 if weights.ruling and any(SYLLABUS.match(texts[i]) for i in range(start, end + 1)):
@@ -386,7 +459,7 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
                 if 0 <= i < len(texts) and used + size[i] <= limit:
                     numbers = sorted([*numbers, i])
                     used += size[i]
-                    grew = weights.ruling or not body
+                    grew = weights.ruling or weights.standard or not body
         score = best[0]
     part = cut(piece, spec(numbers)) if len(numbers) < len(texts) else None
     return score + .35 * title, part or piece
@@ -397,19 +470,23 @@ def outline(pieces: tuple[Piece, ...], query: str, complete: bool = False) -> tu
     ruling = bool(CASE.match(query))
     holding = bool(re.search(r"\bh[oe]ld(?:s|ing)?\b|\bconclu", query, re.I))
     target = temporal.cutoff(query)
+    standard = bool(re.search(r"\bRFC ?\d{3,5}\b", query, re.I))
     query = core(query)
     if not VERSIONS.search(query):
         query = temporal.AS_OF.sub(" ", query)
-    weights = replace(weigh(pieces, query), ruling=ruling, holding=holding,
+    weights = replace(weigh(pieces, query), ruling=ruling, holding=holding, event=event_in(query),
+                      standard=standard,
+                      since=first_year(pieces, query, event_in(query)),
                       birth=bool(re.search(r"\bbirth|\bborn\b", query)))
     small = sum(piece.tokens for piece in pieces) <= SMALL_PAGE
+    newest = releases(pieces, weights)
     # A page of prices or limits is opened for its figures, also when the query only names the product.
     named = " ".join(piece.title for piece in pieces[:4])
     figures = re.search(r"\b(?:pricing|quotas?|limits)\b", named, re.I)
     tabular = bool(TABULAR.search(query) or figures)
     opinion = next((place for place, piece in enumerate(pieces) if weights.ruling and re.search(
         r"\bdelivered the opinion of the court\b", piece.content, re.I)), 0)
-    scored = []
+    scored, priced = [], 0
     times = {}
     requested_version = temporal.VERSION.search(query)
     for place, piece in enumerate(pieces):
@@ -421,11 +498,31 @@ def outline(pieces: tuple[Piece, ...], query: str, complete: bool = False) -> tu
                 score *= 1.5
         if figures and re.search(r"[$€£]\s?\d", part.content) and "pricing" in figures[0].lower():
             score = (score * 1.3 + 4) * (1.8 if place < 6 else 1)  # the main prices come first
+            if part.kind == "table":
+                priced += 1
+                score = score * 2.5 + 10 if priced == 1 else score  # the plan itself, before add-ons and examples
         if figures and place < 20 and part.kind == "table" and FIGURE.search(part.content):
             score += 6
         brief = not small and part.tokens < 25 and part.kind == "section"
         if (brief and not FIGURE.search(part.content)) or re.search(r"\[Page\]", part.content[:300]):
             score *= .4  # a bare heading, or the running head of a printed page
+        if part.kind == "table" and re.search(r"\bfinal\b.*\b(?:standings|ranking)", query, re.I) and re.search(
+                r"\bGroup [A-P]\b", part.title + part.content[:80]):
+            score *= .5  # a table of one group is not the final one
+        if part.tokens < 25 and piece.kind == "section" and any(
+                other.kind == "table" and all(line in other.content for line in piece.content.split("\n"))
+                for other in pieces[place + 1:place + 3]):
+            score *= .4  # the caption of the table that follows, which repeats it
+        if weights.birth and place < 4 and LIFESPAN.search(part.content[:1200]):
+            score = score * 2 + 10  # the opening of a page about a person
+        if place in newest:
+            score = 40.0  # the section of that very release
+        if part.kind == "table" and CHANGES.search(piece.title) and not re.search(r"\bchang", query, re.I):
+            score *= .4  # corrections to a table are not the table
+        if brief and len(part.content.split("\n")) < 3 and not re.search(r"[.:!?]\W*$", part.content):
+            score *= .4
+        if REFERENCE.search(part.content):
+            score *= .4  # footnotes repeat the subject, also in the caption of a table
         if place < opinion:
             score *= .4  # the summary before the opinion is not the ruling's own words
         if requested_version:

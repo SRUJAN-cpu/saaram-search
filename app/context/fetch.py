@@ -19,6 +19,8 @@ HEADERS = {
     "Accept-Language": "en;q=0.9,*;q=0.5",
     "Accept-Encoding": "gzip",
 }
+# Wikimedia asks clients to say where they can be read about. Some other sites refuse a name with an address in it.
+WIKIMEDIA = {"User-Agent": "Mozilla/5.0 (compatible; SaaramSearch/0.1; +https://github.com/SRUJAN-cpu/saaram-search)"}
 
 
 class FetchError(Exception):
@@ -54,7 +56,7 @@ def pinned_request(client: httpx.AsyncClient, target: Destination, address: str,
     """Connect to the checked address; keep the real name for Host, SNI and certificates."""
     return client.build_request(
         method, target.url.copy_with(host=address, fragment=None), content=content,
-        headers=HEADERS | (headers or {}) | {"Host": target.url.netloc.decode("ascii")},
+        headers=HEADERS | (WIKIMEDIA if target.url.host.endswith(".wikipedia.org") else {}) | (headers or {}) | {"Host": target.url.netloc.decode("ascii")},
         extensions={"sni_hostname": target.url.raw_host.decode("ascii")},
         timeout=min(10.0, deadline.current.get().remaining()),
     )

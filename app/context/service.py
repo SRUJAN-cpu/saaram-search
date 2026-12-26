@@ -310,7 +310,7 @@ def build_outline(snapshot: Snapshot, query: str) -> InspectReply:
         chosen.append(item)
     if partial:
         warnings.append(Warning(code="partial", detail=(
-            f"Best {len(chosen)} of {len(pieces)} slices.")))
+            f"{len(chosen)} of {len(pieces)} slices.")))
     return InspectReply(outline=chosen, warnings=warnings)
 
 

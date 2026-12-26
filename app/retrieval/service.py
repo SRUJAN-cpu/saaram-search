@@ -1,12 +1,14 @@
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timezone
 
 from app.contracts import ErrorReply, FindReply, FindRequest
 from app.retrieval import citations, wikipedia
 from app.retrieval.benchmark import BenchmarkProvider
 from app.retrieval.discovery import Discovery, SearchCandidate
-from app.retrieval.ranking import RankingConfig, rank
-from app.retrieval.roles import discovery_query
+from app.retrieval.ranking import RankingConfig, age_window, rank, role_evidence
+from app.retrieval.roles import intent_for, subject_query
+from app.retrieval.selection import complements
 from app.retrieval.tavily import TavilyProvider
 from app.retrieval.verify import CHECKED, Found, verify
 
@@ -49,28 +51,48 @@ async def find(request: FindRequest) -> FindReply | ErrorReply:
         added = rank(request, extra[:EXTRA], config=config).results
         reply = FindReply(results=reply.results[:CHECKED - len(added)] + added)
         candidates = candidates + extra
-    return await checked(request, candidates, reply, keep_locked=seeded)
+    return await checked(request, candidates, reply, config=config, keep_locked=seeded)
 
 
 async def checked(request: FindRequest, candidates: list[SearchCandidate], reply: FindReply, *,
-                  keep_locked: bool) -> FindReply:
+                  config: RankingConfig, keep_locked: bool) -> FindReply:
     """Read the leading pages, then list only the few that hold up."""
-    source = {item.url: item for item in candidates}
-    query = discovery_query(request) if request.role else request.query
+    source = {}
+    for item in candidates:
+        current = source.get(item.url)
+        if current is None or (item.relevance_score or 0) > (current.relevance_score or 0):
+            source[item.url] = item
+    role = intent_for(request.role)
+    query = subject_query(request, role)
+    window = age_window(request, datetime.now(timezone.utc).date(), config)
     found = []
     for place, result in enumerate(reply.results):
         item = source[result.url]
         score = item.relevance_score if item.relevance_score is not None else 1 / (place + 1)
-        found.append(Found(result, .35 * score + .3 * (result.trust - .5) - .01 * place,
-                           item.snippet or ""))
+        bonus, _ = role_evidence(item, role, config)
+        base = .35 * score + .3 * (result.trust - .5) - .01 * place + bonus
+        found.append(Found(result, base, item.snippet or "", window=window,
+                           freshness_weight=config.freshness_weight, intent=role,
+                           passage_weight=config.role_passage_weight))
     best = await verify(query, found, keep_locked=keep_locked)
     results = []
-    if best and best[0][0] >= CLEAR and not keep_locked:  # a clear answer does not need company that is far weaker
-        best = [row for row in best if row[0] >= CLOSE * best[0][0]] or best[:1]
-    for score, item in best[:MAX_RESULTS]:
+    # Only read passages can earn an extra slot, never an unverified snippet.
+    picks = complements(request.query, [
+        item.passage if score > 0 and item.trust(query) > .3 else ""
+        for score, item in best
+    ], limit=MAX_RESULTS - 1)
+    minimum = CLOSE * best[0][0] if best and best[0][0] >= CLEAR and not keep_locked else 0
+    order = [0, *picks] if best else []
+    order.extend(i for i, (score, _) in enumerate(best)
+                 if i and i not in picks and (not minimum or score >= minimum))
+    for index in order[:MAX_RESULTS]:
+        score, item = best[index]
         old = item.result
         title = old.title if len(old.title) <= TITLE_CHARS else old.title[:TITLE_CHARS - 1].rstrip() + "…"
+        evidence = "Page text" if item.passage else "Search listing"
+        if item.need:
+            evidence += f" ({item.need})"
         results.append(old.model_copy(update={
             "title": title, "trust": item.trust(query),
-            "why": f"{'Official' if item.official(query) else 'Read'}, match {min(1.0, max(0.0, score)):.2f}"}))
+            "why": f"{evidence}, match {min(1.0, max(0.0, score)):.2f}"}))
     return FindReply(results=results)

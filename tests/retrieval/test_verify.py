@@ -97,3 +97,136 @@ def test_ruling_beats_pages_about_it(web, results):
         + "<p>The parties dispute the facts of the case at length.</p>" * 160 + "<p>We hold that weaving is protected speech.</p>", .6)
     reply = find(name + " (8th Cir. 2008) weaving is protected speech")
     assert reply[0]["url"] == "https://court.example/case"
+
+
+def test_distinct_evidence_survives_candidate_and_result_cutoffs(web, results):
+    for i in range(12):
+        add(web, results, f"https://loom.example/rates/{i}", PAGE.format(
+            "Loom rental prices", f"Loom rental prices are 20 per day at location {i}."), .96 - i / 100)
+    url = "https://returns.example/rules"
+    web[url] = PAGE.format("Deposit refunds", "Deposit refunds are processed after seven days.")
+    results.append(SearchCandidate(url=url, title="Deposit refunds", relevance_score=.49))
+    reply = find("Loom rental prices and deposit refunds")
+    assert url in [item["url"] for item in reply[:2]]
+    assert len(reply) <= 3
+    assert len([u for u, _ in web["seen"] if "wikipedia" not in u]) <= 10
+
+
+def test_comparison_prefers_evidence_over_repeated_mentions(web, results):
+    for i in range(3):
+        add(web, results, f"https://guide.example/{i}", PAGE.format(
+            "Saffron pricing", f"Saffron pricing for monthly visitors in region {i} varies."), .93)
+    url = "https://indigo.example/prices"
+    add(web, results, url, PAGE.format("Pricing", "Indigo costs fifteen credits monthly."), .44)
+    assert url in [r["url"] for r in find("Compare Saffron and Indigo pricing")[:2]]
+
+
+def test_verified_page_date_breaks_tie_without_making_up_dates(web, results):
+    from datetime import datetime, timezone
+    today = datetime.now(timezone.utc).date().isoformat()
+    for label, day, score in [("old", "2017-02-03", .94), ("new", today, .83)]:
+        add(web, results, f"https://plant.example/{label}",
+            f'<meta property="article:modified_time" content="{day}">' +
+            PAGE.format("Cotton water limits", f"Cotton water limits at the {label} site apply daily."), score)
+    reply = find("cotton water limits", freshness={"max_age_days": 30})
+    assert reply[0]["url"].endswith("/new")
+    assert reply[0]["date"] == today
+    assert find("2017 cotton water limits", freshness={"max_age_days": 30})[0]["url"].endswith("/old")
+
+
+def test_role_survives_verification_on_identical_topic(web, results):
+    for label, words, score in [("a", "Designer", .9), ("b", "Operator", .78)]:
+        url = f"https://press.example/{label}"
+        web[url] = PAGE.format("Press setup", f"The press setup handbook covers weekly checks at line {label}.")
+        results.append(SearchCandidate(url=url, title="Press setup", snippet=words,
+                                       relevance_score=score))
+    assert find("press setup", role="Designer")[0]["url"].endswith("/a")
+    assert find("press setup", role="Operator")[0]["url"].endswith("/b")
+
+
+def test_claim_supported_in_body_beats_keyword_title(web, results):
+    query = "cotton shuttle maintenance interval"
+    url = "https://example.org/teaser"
+    web[url] = PAGE.format("Storefront", "Browse our collection of aprons and hats.")
+    results.append(SearchCandidate(url=url, title=query, snippet=query, relevance_score=.99))
+    add(web, results, "https://manual.example/schedule",
+        "<h1>Service manual</h1><p>Cotton shuttle maintenance interval is six weeks.</p>", .65)
+    reply = find(query)
+    assert reply[0]["url"].endswith("/schedule")
+    assert "teaser" not in str(reply)
+
+
+def test_explicit_archive_can_be_the_correct_citation(web, results):
+    old = "https://example.org/legacy"
+    add(web, results, old, PAGE.format("2016 permit schedule",
+        "Archived 2016 permit schedule. This policy was superseded by the new rules."), .87)
+    add(web, results, "https://example.org/current",
+        PAGE.format("Permit schedule", "See the archived 2016 permit schedule for former rates."), .68)
+    assert find("archived 2016 permit schedule")[0]["url"] == old
+
+
+def test_department_in_longer_role_changes_the_selected_source(web, results):
+    for topic in ("pricing cost", "security model isolation"):
+        url = "https://example.org/" + topic.split()[0]
+        web[url] = PAGE.format("Cloth service", f"Cloth service {topic} for the hosted service.")
+        results.append(SearchCandidate(url=url, title=topic, relevance_score=.8))
+    assert find("Cloth service", role="finance analyst")[0]["url"].endswith("/pricing")
+    assert find("Cloth service", role="security lead")[0]["url"].endswith("/security")
+
+
+def test_unread_page_is_not_described_as_read(web, results):
+    add(web, results, "https://locked.example/a", served(status=403), .95)
+    assert find()[0]["why"].startswith("Search listing")
+
+
+@pytest.mark.parametrize("role,expected", [
+    ("Finance analyst", "a"),
+    ("Platform engineering", "b"),
+    ("Security architect", "c"),
+    ("Legal counsel", "d"),
+    ("Site reliability engineer", "e"),
+    ("I need to estimate monthly spend and overages", "a"),
+])
+def test_information_need_changes_verified_winner(web, results, role, expected):
+    # Identical listings. Only the page bodies contain the decision evidence.
+    documents = {
+        "a": "Each seat is $18 per month. Additional usage is billed per unit.",
+        "b": "The API accepts 30 requests per second. Payloads cannot exceed 5 MB.",
+        "c": "Records are encrypted at rest. Only signed tokens can access the tenant.",
+        "d": "Termination requires written notice. Liability is capped by the agreement.",
+        "e": "Guaranteed uptime is 99.9 percent. Failover restores service in ten minutes.",
+    }
+    for key, body in documents.items():
+        assert role.lower() not in body.lower()
+        add(web, results, "https://example.org/" + key, PAGE.format("Orchid Cloud", body), .88)
+    reply = find("Orchid Cloud launch review", role=role)
+    assert reply[0]["url"].endswith("/" + expected)
+    assert "match" in reply[0]["why"] and len(reply[0]["why"]) <= 300
+    assert len([u for u, _ in web["seen"] if u.startswith("https://example.org/")]) == 5
+
+
+def test_role_cues_do_not_replace_subject(web, results):
+    add(web, results, "https://example.org/other", PAGE.format("Unrelated gallery",
+        "Monthly subscription fees and usage charges. Discounted rates per seat."), .99)
+    add(web, results, "https://example.org/right", PAGE.format("Orchid Cloud",
+        "Orchid Cloud users pay $10 per month."), .65)
+    assert find("Orchid Cloud launch review", role="Finance")[0]["url"].endswith("/right")
+
+
+def test_role_evidence_in_a_later_section_is_distinct_from_shared_intro(web, results):
+    common = PAGE.format("Northlake rental", "Northlake rental is open daily for reservations.")
+    for path, text in [("hours", "Opening hours are from nine to five."),
+                       ("plans", "Additional seats are billed per unit each month.")]:
+        add(web, results, f"https://example.org/{path}", common + f"<h2>Notes</h2><p>{text}</p>", .8)
+    reply = find("Northlake rental", role="budget owner")
+    assert reply[0]["url"].endswith("/plans")
+    assert "pricing" in reply[0]["why"]
+
+
+def test_semantic_ranking_can_be_disabled(web, results, monkeypatch):
+    monkeypatch.setenv("SAARAM_RANKING_JSON", json.dumps(
+        dict(role_title_weight=0, role_snippet_weight=0, role_passage_weight=0)))
+    for path, text in [("hours", "Opening hours are from nine to five."),
+                       ("plans", "Additional seats are billed per unit each month.")]:
+        add(web, results, f"https://example.org/{path}", PAGE.format("Northlake rental", text), .8)
+    assert find("Northlake rental", role="finance")[0]["url"].endswith("/hours")

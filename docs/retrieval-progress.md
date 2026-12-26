@@ -32,7 +32,7 @@ The [organizer guide](https://hack.produck.dev/flame/benchmark/#contract) identi
 
 Set SAARAM_RANKING_JSON in the server environment or local .env to override the defaults. This example uses default weights and a sample host override.
 
-    SAARAM_RANKING_JSON='{"authority_weight":0.2,"freshness_weight":0.1,"role_title_weight":0.12,"role_snippet_weight":0.08,"recent_days":90,"authority_by_host":{"docs.example.org":0.8}}'
+    SAARAM_RANKING_JSON='{"authority_weight":0.2,"freshness_weight":0.1,"role_title_weight":0.12,"role_snippet_weight":0.08,"role_passage_weight":0.24,"recent_days":90,"authority_by_host":{"docs.example.org":0.8}}'
 
 The override map is empty by default. Use lowercase exact hostnames. Weights and ratings must be in [0, 1]. A zero weight disables that adjustment. Invalid settings fail validation before provider calls.
 
@@ -44,11 +44,21 @@ The override map is empty by default. Use lowercase exact hostnames. Weights and
 
 ## Role-aware retrieval
 
-For each nonblank role, append a space and the whitespace-normalized role to the original query for one provider call. This sends role text to the selected provider, including Tavily for public requests. Preserve the original request and opaque search_url. Null and whitespace-only roles use the exact original query.
+The query stays intact in FindRequest. Discovery derives one primary query. Known roles map to up to two information needs, with at most four added hint words. Role descriptions can also activate a need by describing two distinct aspects of a decision. Unknown roles retain the literal fallback. Null and blank roles do not enrich the query. Existing public secondary sources and the ten-page verification ceiling are unchanged. Seeded discovery remains isolated.
 
-For local ranking, normalize Unicode and case, then count distinct whole role terms found independently in the title and snippet. Repetitions add no extra weight. Add role_title_weight times title coverage and role_snippet_weight times snippet coverage, with defaults 0.12 and 0.08. A full match in both adds 0.20. Zero weights disable local bonuses while keeping discovery enrichment. When every provider score is missing and role bonuses differ, use 0.05 divided by position in place of the usual reciprocal position so role evidence can change the order. Otherwise preserve the baseline position rule.
+The local rules cover costs, integration constraints, access controls, privacy, contract obligations, purchasing, reliability and troubleshooting. Each need has independent groups of cues. Two groups saturate the score. Repeating a single cue cannot do that. Known-role scoring uses the substance of the decision instead of requiring a job title. This is a small rule-based vocabulary and can miss unfamiliar roles, paraphrases and other languages.
 
-The explanation reports coverage for positive bonuses. Role matches do not alter trust, original query matches or the freshness window. This lexical approach cannot infer synonyms or occupations from related concepts alone.
+SAARAM_RANKING_JSON accepts role_title_weight (0.12), role_snippet_weight (0.08) and role_passage_weight (0.24). Setting all three to zero disables those bonuses. Page checks use the subject separately from discovery hints. They consider the best excerpt and up to eight short section samples already in memory, rewarding the strongest individual section only on a subject match. Trust stays separate. No additional paid requests or remote models.
+
+## Offline retrieval improvements
+
+Multi-part questions reserve space for missing query terms before the ten-page cutoff and again using read passages before returning at most three results. Verification carries forward role evidence, uses declared page dates when available, and keeps historical requests exempt from age penalties. Short pages can qualify when they contain direct evidence. Unread pages are labelled as listings.
+
+The supplied score showed 0/4 on roles. No individual run traces were available. These are offline reproductions, not a measured benchmark improvement. Six of ten indirect-role cases initially failed and all ten now pass. All 134 retrieval tests and 267 repository tests passed on the revised code. No practice, final or live searches were run.
+
+A local microbenchmark used 20 invented listings and ten synthetic eight-section pages. Across 50 timed samples after warmup, median ranking plus role scoring was 1.66 ms without a role and 15.44 ms for a finance role. This excludes network, parsing and general page verification.
+
+To review an existing practice attempt, open the private result link locally in the original terminal. Record only redacted task IDs, grade reasons and token counts. Never share the address bar, run key, raw prompts or account data.
 
 ## Verification
 

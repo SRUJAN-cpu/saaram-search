@@ -123,3 +123,47 @@ def test_unmatched_role_keeps_ordinal_baseline():
              SearchCandidate(url="https://college.edu/second")]
     baseline = rank(make_request("course", None), items, config=RankingConfig())
     assert rank(make_request("course", "designer"), items, config=RankingConfig()) == baseline
+
+
+@pytest.mark.parametrize("role,winner", [
+    ("budget owner", 0), ("security architect", 1), ("privacy officer", 2),
+])
+def test_indirect_evidence_in_titles_and_snippets(role, winner):
+    rows = [
+        ("Harbor entry fees", "Membership dues are charged per visitor each month."),
+        ("Harbor access controls", "All visitors must authenticate with a badge."),
+        ("Harbor retention policy", "Visitor records are deleted on request with consent."),
+    ]
+    items = [SearchCandidate(url=f"https://example.org/{i}", title=t, snippet=s,
+                             relevance_score=.81 - .01 * i) for i, (t, s) in enumerate(rows)]
+    reply = rank(make_request("Harbor admission", role), items, config=RankingConfig())
+    assert reply.results[0].url == items[winner].url
+    assert all(item.trust == .5 for item in reply.results)
+
+
+@pytest.mark.parametrize("role,hints", [
+    ("finance team", {"pricing", "billing"}),
+    ("security architect", {"access", "controls", "encryption"}),
+    ("I need to check uptime and recovery", {"uptime", "recovery"}),
+    ("Evaluate charges per user", {"pricing", "billing"}),
+])
+def test_intent_hints_are_bounded_and_do_not_multiply_searches(role, hints):
+    body = make_request("Zephyr workspace launch review", role)
+    provider = AsyncMock(spec=SearchProvider)
+    provider.search.return_value = []
+    asyncio.run(Discovery(public=provider).discover(body))
+    provider.search.assert_awaited_once()
+    sent, = provider.search.await_args.args
+    assert sent.startswith("Zephyr workspace ")
+    assert hints <= set(sent.split())
+    assert len(sent.split()) <= 6
+    assert body.query == "Zephyr workspace launch review"
+
+
+def test_repetition_does_not_create_new_evidence():
+    from app.retrieval.roles import intent_for
+
+    intent = intent_for("budget owner")
+    assert intent.evidence("fees " * 500) == intent.evidence("fees")
+    assert intent.evidence("fees per month") > intent.evidence("fees")
+    assert intent.evidence("budget owner") == 0

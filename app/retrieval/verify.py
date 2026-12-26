@@ -4,12 +4,15 @@ import asyncio
 import re
 import time
 from dataclasses import dataclass, replace
+from datetime import date, datetime, timezone
 from urllib.parse import unquote, urlsplit
 
 from app.context import focus
 from app.context import service as context
 from app.contracts import Result
 from app.core import deadline
+from app.retrieval.ranking import freshness_signal, historical
+from app.retrieval.roles import Intent
 
 CHECKED = 10          # candidates read per request
 SECONDS = 7.0
@@ -39,6 +42,12 @@ class Found:
     relevance: float
     snippet: str = ""
     note: float = 0.0  # trust learnt from reading the page, 0 when nothing was
+    passage: str = ""
+    window: int | None = None
+    freshness_weight: float = 0.0
+    intent: Intent | None = None
+    passage_weight: float = 0.0
+    need: str = ""
 
     def official(self, query: str) -> bool:
         """The host is named after what is asked about, or is a government or court."""
@@ -78,14 +87,13 @@ SITE_OF = re.compile(r"-?(?:s|lang|language|project|foundation|prize|docs?|inc|c
 # Drafts, mirrors and the pages of an older version than the one that is asked about.
 COPY = re.compile(r"//(?:www\d|draft|staging|beta|dev-?docs|mirror)\.|/draft/", re.I)
 OLD = re.compile(r"/docs?/v?(\d+(?:\.\d+)*)/")
-ROLE = re.compile(r"official documentation$")
 FOREIGN = re.compile(r"[?&]hl=(?!en)|//[^/]+/(?:[a-z]{2}[-_][a-z]{2}|[a-z]{2})/", re.I)
 ENGLISH = re.compile(r"//[^/]+/(?:en(?:-[a-z]{2})?|us|uk)/", re.I)
 
 
-def reading(snapshot) -> float:
+def reading(snapshot, query: str) -> float:
     text = " ".join(piece.content for piece in snapshot.document.pieces)[:20000]
-    if SPONSORED.search(text) or SUPERSEDED.search(text[:3000]):
+    if SPONSORED.search(text) or (SUPERSEDED.search(text[:3000]) and not historical(query, datetime.now(timezone.utc).date())):
         return .2
     return .7 if OWN_TEST.search(text) else 0.0
 
@@ -94,10 +102,12 @@ def judge(snapshot, found: Found, query: str) -> tuple[float, str] | None:
     """(score, its best passage), or None when the page is no use to a reader without an account."""
     pieces = snapshot.document.pieces
     codes = {warning.code for warning in snapshot.warnings}
-    if snapshot.status >= 400 or codes & {"login_required", "not_found"} or sum(
-            piece.tokens for piece in pieces) < 40:
+    if snapshot.status >= 400 or codes & {"login_required", "not_found"} or not pieces:
         return None
     asked = focus.terms(query)
+    short = sum(piece.tokens for piece in pieces) < 40
+    if short and share(" ".join(p.content for p in pieces), asked) < .5:
+        return None
     best, _ = focus.outline(pieces, query)
     host = urlsplit(found.result.url)
     head = " ".join([found.result.title, re.sub(r"[/_+.-]", " ", unquote(host.netloc + host.path)),
@@ -105,6 +115,9 @@ def judge(snapshot, found: Found, query: str) -> tuple[float, str] | None:
     about = share(head, asked)
     answer = share(f"{best[0].title}\n{best[0].content}", asked) if best else 0.0
     score = .45 * answer + .35 * about
+    # A matching title alone is poor citation evidence.
+    if asked and best and not share(best[0].content, asked):
+        score -= .4
     if focus.CASE.match(query):
         # The ruling itself, not a page or a later case that mentions it.
         name = focus.terms(query[:len(query) - len(focus.CASE.sub("", query))])
@@ -124,7 +137,7 @@ def judge(snapshot, found: Found, query: str) -> tuple[float, str] | None:
     if (old := OLD.search(found.result.url)) and re.search(r"\b\d+(?:\.\d+)*\b", query) and not re.search(
             rf"\b{re.escape(old[1])}\b", query):
         score -= .25
-    if best and best[0].tokens < 15:
+    if best and best[0].tokens < 15 and answer < .5:
         score -= .3
     subject = set(focus.terms(re.sub(r"\(.*?\)", "", found.result.title)))
     if "wikipedia.org/wiki/" in found.result.url and subject and subject <= set(asked):
@@ -143,7 +156,7 @@ def judge(snapshot, found: Found, query: str) -> tuple[float, str] | None:
     text = " ".join(piece.content for piece in pieces)[:20000]
     if SPONSORED.search(text):
         score -= .4
-    if SUPERSEDED.search(text[:3000]):
+    if SUPERSEDED.search(text[:3000]) and not historical(query, datetime.now(timezone.utc).date()):
         score -= .4
     if re.search(r"\btests?|tested|benchmark|compare", query, re.I) and OWN_TEST.search(text):
         score += .3
@@ -182,17 +195,47 @@ async def verify(query: str, candidates: list[Found], *, keep_locked: bool = Fal
         time.monotonic() + max(0.0, deadline.current.get().remaining() - 3))
 
 
+def passage_evidence(item: Found, query: str, passage: str, page) -> tuple[float, str, str]:
+    """Check a bounded set of sections on a page that covers the subject."""
+    fallback = (0.0, "", passage)
+    if not item.intent or not item.intent.needs or not item.passage_weight:
+        return fallback
+    pieces = page.document.pieces
+    opening = pieces[0]
+    subject = f"{opening.title} {opening.content[:1200]} {passage[:2400]}"
+    if share(subject, focus.terms(query)) < .25:
+        return fallback
+
+    # Score sections separately. A word in a footer cannot complete a match in the lead.
+    sections = [passage[:2400], *(piece.content[:700] for piece in pieces[:8])]
+    strongest = fallback
+    for text in sections:
+        score, hint = item.intent.match(text)
+        if item.passage_weight * score > strongest[0]:
+            strongest = (item.passage_weight * score, hint, text)
+        if score == 1:
+            break
+    return strongest
+
+
 def order(query: str, items: list[Found], pages: list, keep_locked: bool = False,
           stop: float = float("inf")) -> list[tuple[float, Found]]:
     """pages: a snapshot, None for not known in time, False for unreadable. No page is judged after `stop`."""
-    good, poor, passages = [], [], {}
+    good, poor = [], []
+    today = datetime.now(timezone.utc).date()
     for place, (item, page) in enumerate(zip(items, pages)):
         base = item.relevance
+        if page and page.status < 400 and page.document.date:
+            item = replace(item, result=item.result.model_copy(update={"date": page.document.date}))
+        age, _ = freshness_signal(item.result.date, today, item.window)
+        base += age * item.freshness_weight
+        if page and item.window and any(w.code == "outdated" for w in page.warnings):
+            base -= 2 * item.freshness_weight
         if WEAK.search(urlsplit(item.result.url).hostname or "") or re.search(
                 r"/(?:Talk|User|Draft|User_talk):", item.result.url):
             base -= .3
         elif item.official(query):
-            base += .3 if ROLE.search(query) else .15
+            base += .15
         if page is None or page and (page.size > HUGE or time.monotonic() > stop):
             asked = focus.terms(query)
             guess = .3 * share(f"{item.result.title}\n{item.snippet}", asked)
@@ -202,14 +245,15 @@ def order(query: str, items: list[Found], pages: list, keep_locked: bool = False
         elif page is False or (fit := judge(page, item, query)) is None:
             poor.append((base, -place, item))
         else:
-            passages[-place] = fit[1]
-            good.append((base + fit[0], -place, replace(item, note=reading(page))))
+            bonus, need, evidence = passage_evidence(item, query, fit[1], page)
+            checked = replace(item, note=reading(page, query), passage=evidence, need=need)
+            good.append((base + fit[0] + bonus, -place, checked))
     chosen = sorted(good, key=lambda row: row[:2], reverse=True)
     if keep_locked or not chosen:
         chosen += sorted(poor, key=lambda row: row[:2], reverse=True)
     seen, kept = set(), []
     for score, place, item in chosen:  # mirrors and other addresses of one page
-        key = passages.get(place) or item.result.url
+        key = item.passage or item.result.url
         if key not in seen:
             seen.add(key)
             kept.append((score, item))

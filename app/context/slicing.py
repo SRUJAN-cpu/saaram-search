@@ -71,6 +71,17 @@ def is_hidden(node) -> bool:
     return node.get("hidden") is not None or bool(HIDDEN_STYLE.search(node.get("style") or ""))
 
 
+MENU = re.compile(r"(?:^|[\s_-])(?:navbox|navbar|breadcrumbs?|mw-editsection|mw-portlet(?:-lang)?|"
+                  r"interlanguage-link|skip-link|cookie-(?:banner|consent|notice))(?:$|[\s_-])", re.I)
+
+
+def is_menu(node) -> bool:
+    """Links around the content, by their stated role or a widely used class name."""
+    if node.get("role") in ("navigation", "banner", "contentinfo", "search", "menu", "menubar"):
+        return not node.xpath(".//h1|.//main|.//article")
+    return bool(MENU.search(node.get("class") or "")) and not node.xpath(".//h1|.//main|.//article")
+
+
 def is_chrome(node) -> bool:
     """A site-wide banner or footer, not the heading or notes of an article."""
     if any(parent.tag in ("main", "article", "section") for parent in node.iterancestors()):
@@ -106,7 +117,7 @@ class Walker:
         tag = node.tag
         if not isinstance(tag, str):
             return
-        if tag in DROP or tag in ("header", "footer") and is_chrome(node):
+        if tag in DROP or tag in ("header", "footer") and is_chrome(node) or is_menu(node):
             self.inline.append(" ")  # never join the words on both sides
             return
         if is_hidden(node):
@@ -141,7 +152,8 @@ class Walker:
                 self.flush()
                 self.blocks.append(("chart", label or one_line(text), text))
         elif tag == "svg":
-            labels = [one_line(t) for t in node.itertext() if t.strip()]
+            labels = [one_line(t) for t in node.xpath(".//text()[not(ancestor::*[local-name()='style' "
+                                                      "or local-name()='script'])]") if t.strip()]
             if len(labels) > 2:  # icons carry at most a title
                 self.flush()
                 self.blocks.append(("chart", labels[0], "\n".join(labels)))

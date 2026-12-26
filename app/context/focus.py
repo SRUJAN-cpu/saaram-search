@@ -10,13 +10,15 @@ from dataclasses import dataclass, replace
 
 from app.context.slicing import Piece, count_tokens, one_line, shorten
 
-EXCERPT_TOKENS = 260
+EXCERPT_TOKENS = 220
 WHOLE_TOKENS = 340      # slices up to this size are offered whole
-SMALL_PAGE = 900        # so are all slices of a page up to this size
-MAX_OUTLINE = 3
-TITLE_CHARS = 110
+MERGED_TOKENS = 380     # a page up to this size is offered as one slice
+SMALL_PAGE = 1500       # all slices of a page up to this size are listed, when they are few
+MAX_SMALL = 6
+MAX_OUTLINE = 2
+TITLE_CHARS = 80
 TABULAR = re.compile(r"\b(?:balance sheets?|statements? of|medals?|table|standings|rankings?|"
-                     r"population|census|total|inventor(?:y|ies))\b", re.I)
+                     r"population|census|total|inventor(?:y|ies)|pric(?:e|es|ing)|paid|costs?|fees?|releases?)\b", re.I)
 FIGURE = re.compile(r"(?<![\d.,])(?!(?:1[89]|20)\d\d(?![\d,]))\d")  # any number but a lone year
 STOP = frozenset("a an and any are as at be by can did do does for from give had has have how i in into is it "
                  "its last many me most much my of on or our says that the their them these they this those to "
@@ -36,7 +38,9 @@ def core(query: str) -> str:
 
 
 def stem(word: str) -> str:
-    """Join simple English forms only: release, releases, released."""
+    """Join related English forms: release, released; orthodox, orthodoxy; politics, political."""
+    if len(word) >= 7 and word.isalpha():
+        return word[:6]
     for ending in ("ies", "es", "ed", "s"):
         if word.endswith(ending) and len(word) - len(ending) >= 4 and not word.endswith("ss"):
             base = word[:-len(ending)] + ("y" if ending == "ies" else "")
@@ -47,6 +51,33 @@ def stem(word: str) -> str:
 def terms(text: str) -> list[str]:
     return [stem(w) for w in re.findall(r"\w+", text.casefold().replace("’", "").replace("'", ""))
             if w not in STOP]
+
+
+SAME = {"birth": ("born",), "namesake": ("named",), "founded": ("established",)}
+MONTHS = {m: i for i, m in enumerate(
+    "jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+DATED = re.compile(r"\b(\d{4})-(\d\d)-(\d\d)\b|\b(\d{1,2}) ([A-Z][a-z]{2})[a-z]*\.?,? (\d{4})\b"
+                   r"|\b([A-Z][a-z]{2})[a-z]*\.? (\d{1,2}),? (\d{4})\b")
+AS_OF = re.compile(r"\bas of ([A-Z]?\w+ \w+,? \w+|\d{4}-\d\d-\d\d)")
+BORN = re.compile(r"\bborn\b[^.]{0,80}\b1[0-9]\d\d\b|\((?:[^()]{0,40}\b)?1[0-9]\d\d ?[–-]")
+FIRST = re.compile(r"\b(?:initial|first|original)\b", re.I)
+HELD = re.compile(r"\b(?:we|court)\b[^.]{0,40}\b(?:hold|holds|held|conclude)\b|\bit is (?:so ordered|unconstitutional)\b", re.I)
+
+
+def day_in(text: str) -> tuple[int, int, int] | None:
+    """The first unambiguous date in the text."""
+    for m in DATED.finditer(text):
+        if m[1]:
+            return int(m[1]), int(m[2]), int(m[3])
+        month = MONTHS.get((m[5] or m[7]).lower())
+        if month:
+            return (int(m[6]), month, int(m[4])) if m[5] else (int(m[9]), month, int(m[8]))
+    return None
+
+
+def as_of(query: str) -> tuple[int, int, int] | None:
+    match = AS_OF.search(query)
+    return day_in(match[1]) if match else None
 
 
 def units(content: str) -> list[tuple[int, int]]:
@@ -92,11 +123,16 @@ def head_rows(texts: list[str]) -> int:
 class Weights:
     word: dict
     pair: dict
+    until: tuple | None = None  # "as of" date in the query: later rows do not count
+    first: bool = False         # the query asks for initial releases
+    ruling: bool = False
+    birth: bool = False
 
 
 def weigh(pieces, query: str) -> Weights:
     """Rarer on this page means more telling. Neighbouring query words count as phrases."""
     asked = terms(query)
+    asked += [stem(w) for word, others in SAME.items() if stem(word) in asked for w in others]
     words, pairs = Counter(), Counter()
     for piece in pieces:
         there = terms(f"{piece.title}\n{piece.content}")
@@ -106,7 +142,7 @@ def weigh(pieces, query: str) -> Weights:
     word = {t: math.log(1 + size / (.5 + words[t])) ** 1.3 for t in set(asked) if words[t]}
     pair = {p: math.log(1 + size / (.5 + pairs[p])) ** 1.3
             for p in set(zip(asked, asked[1:])) if pairs[p]}
-    return Weights(word, pair)
+    return Weights(word, pair, as_of(query), bool(FIRST.search(query)))
 
 
 def value(found: list[str], weights: Weights) -> float:
@@ -121,7 +157,22 @@ def row_fit(text: str, weights: Weights) -> float:
     if not label:
         return .3
     known = sum(t in weights.word for t in label) / len(label)
-    return (.3 + .7 * known) * (1.2 if FIGURE.search(text) else .35)
+    return (.3 + .7 * known) * ((1.7 if known == 1 else 1.2) if FIGURE.search(text) else .35)
+
+
+def up_to(texts: list[str], scores: list[float], weights: Weights) -> list[float]:
+    """For "newest as of a date": the newest dated rows up to that day, first releases if asked."""
+    days = [day_in(text) for text in texts]
+    known = sorted({day for day, text in zip(days, texts) if day and day <= weights.until and (
+        not weights.first or START.search(text))}, reverse=True)[:6]
+    if not known:
+        return scores
+    return [0.0 if day and day > weights.until else
+            score + 12 - known.index(day) if day in known and (not weights.first or START.search(text))
+            else score * .5 for text, day, score in zip(texts, days, scores)]
+
+
+START = re.compile(r"(?<![\d.])\d+\.\d+(?:\.0)?(?![\d.]*\d)")  # 3.4 or 3.4.0, not 3.4.1
 
 
 def spec(numbers: list[int]) -> str:
@@ -170,6 +221,8 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
             head -= 1
         room = EXCERPT_TOKENS - sum(size[:head])
         scores = [value(words, weights) * row_fit(text, weights) for words, text in zip(found, texts)]
+        if weights.until:
+            scores = up_to(texts, scores, weights)
         keep, covered = [], Counter()
         for i in sorted(range(head, len(texts)), key=lambda i: (-scores[i], i)):
             if scores[i] <= 0 or keep and scores[i] < .3 * scores[keep[0]]:
@@ -199,6 +252,10 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
                 used += size[end]
                 words += found[end]
                 mark = value(words, weights)
+                if weights.birth and any(BORN.search(texts[i]) for i in range(start, end + 1)):
+                    mark = mark * 1.3 + 4
+                if weights.ruling and any(HELD.search(texts[i]) for i in range(start, end + 1)):
+                    mark *= 1.15
                 if (mark, -used) > best:
                     best, numbers = (mark, -used), list(range(start, end + 1))
         # Use what is left of the budget on the sentences around it.
@@ -216,10 +273,12 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
     return score + .35 * title, part or piece
 
 
-def outline(pieces: tuple[Piece, ...], query: str) -> tuple[list[Piece], bool]:
-    """Best first, and whether anything was left out."""
+def outline(pieces: tuple[Piece, ...], query: str, complete: bool = False) -> tuple[list[Piece], bool]:
+    """Best first, and whether anything was left out. With complete=True a small page is not shortened."""
+    ruling = bool(CASE.match(query))
     query = core(query)
-    weights = weigh(pieces, query)
+    weights = replace(weigh(pieces, query), ruling=ruling,
+                      birth=bool(re.search(r"\bbirth|\bborn\b", query)))
     small = sum(piece.tokens for piece in pieces) <= SMALL_PAGE
     tabular = bool(TABULAR.search(query))
     scored = []
@@ -228,13 +287,13 @@ def outline(pieces: tuple[Piece, ...], query: str) -> tuple[list[Piece], bool]:
         if tabular and (piece.kind == "table" or "Page " == piece.title[:5] and is_rows(
                 [piece.content[a:b] for a, b in units(piece.content)])):
             score *= 1.9  # figures are asked for, and rows hold them
-        scored.append((-score, place, piece if small else part))
+        scored.append((-score, place, piece if small and complete else part))
     scored.sort(key=lambda row: row[:2])
     ranked = [piece for _, _, piece in scored]
-    if small and len(ranked) <= 2 * MAX_OUTLINE:
+    if small and len(ranked) <= MAX_SMALL:
         return ranked, False
     top = -scored[0][0] if scored else 0
-    chosen = [piece for score, _, piece in scored[:MAX_OUTLINE] if -score >= .35 * top]
+    chosen = [piece for (score, _, _), piece in zip(scored[:MAX_OUTLINE], ranked) if -score >= .35 * top]
     return chosen, True
 
 

@@ -48,10 +48,29 @@ CHART_VALUES = """() => {
         Array.from({ length: n }, (_, i) => [labels[i], ...datasets.map(d => d.data[i])]));
   } } catch {}
   try { for (const c of window.Highcharts?.charts ?? []) { if (!c) continue;
-    const s = c.series.filter(x => x.visible); const n = Math.max(0, ...s.map(x => x.data.length));
-    put(c.renderTo, c.title?.textStr, ['', ...s.map(x => x.name)],
-        Array.from({ length: n }, (_, i) => [s.map(x => x.data[i]).find(Boolean)?.category,
-                                             ...s.map(x => x.data[i]?.y)]));
+    // Match categories explicitly. A missing point must not shift later values.
+    const s = c.series.filter(x => x.visible);
+    const rows = [], byCategory = new Map();
+    s.forEach((series, column) => {
+      const occurrences = new Map();
+      for (const point of series.data.slice(0, 2000)) {
+        if (!point) continue;
+        const label = point.category ?? point.name;
+        const index = occurrences.get(label) ?? 0;
+        occurrences.set(label, index + 1);
+        const group = byCategory.get(label) ?? [];
+        let row = label == null ? null : group[index];
+        if (!row) {
+          if (rows.length >= 2000) continue;
+          row = [label, ...s.map(() => null)];
+          rows.push(row);
+          group.push(row);
+          byCategory.set(label, group);
+        }
+        row[column + 1] = point.y;
+      }
+    });
+    put(c.renderTo, c.title?.textStr, ['', ...s.map(x => x.name)], rows);
   } } catch {}
 }"""
 

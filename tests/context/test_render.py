@@ -166,3 +166,18 @@ def test_endless_page_returns_in_time(web, monkeypatch):
     web[SITE + "spin"] = script("while (true) {}")
     assert codes(inspect(SITE + "spin")) == ["partial"]
     assert len(web["seen"]) < render.MAX_REQUESTS + 10
+
+
+def test_sparse_chart_series_keep_their_own_categories(web):
+    web[SITE] = script("""
+      window.Highcharts = {charts: [{renderTo: root, title: {textStr: 'Meter readings'},
+        series: [
+          {visible: true, name: 'East (kW)', data: [{category:'May', y:0}, {category:'June', y:9}]},
+          {visible: true, name: 'West (kW)', data: [{category:'June', y:-3.25}]}
+        ]}]};
+    """)
+    item = next(s for s in inspect()["outline"] if s["kind"] == "chart")
+    content = open_(item["slice_id"])["content"]
+    assert "|  | East (kW) | West (kW) |" in content
+    assert "| May | 0 |  |" in content
+    assert "| June | 9 | -3.25 |" in content

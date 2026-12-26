@@ -7,6 +7,7 @@ from urllib.parse import unquote_plus, urlsplit
 
 from pydantic import Field
 
+from app.context import temporal
 from app.contracts import FindReply, FindRequest, Model, Result
 from app.core.config import LIMITS
 from app.retrieval.discovery import SearchCandidate
@@ -56,14 +57,12 @@ def _mirror(item: SearchCandidate):
 def _authority(host: str, config: RankingConfig) -> tuple[float, str]:
     if host in config.authority_by_host:
         return config.authority_by_host[host], "Configured host rating"
-    if host.endswith((".gov", ".edu")):
-        return 0.65, f".{host.rsplit('.', 1)[1]} host rating"
     return 0.5, "Unrated host, neutral trust"
 
 
 _HISTORY = re.compile(
     r"\b(?:histor(?:y|ic|ical|ically)|archiv(?:e|es|ed|al)|legacy|original|previous|"
-    r"older|vintage|as of|back in|last year|before|at the time|(?:version |v)\d+(?:\.\d+)*)\b",
+    r"older|vintage|as[- ]of|back in|last year|before|at the time|(?:version |v)\d+(?:\.\d+)*)\b",
     re.I,
 )
 
@@ -123,6 +122,7 @@ def rank(
     ordinal_only = all(item.relevance_score is None for item in candidates)
     different_matches = len({bonus for bonus, _ in signals}) > 1
     position_weight = 0.05 if ordinal_only and different_matches else 1.0
+    target = temporal.cutoff(request.query, today)
     ranked = []
     for position, item in enumerate(candidates, start=1):
         bonus, role_reason = signals[position - 1]
@@ -139,6 +139,10 @@ def rank(
         score = (relevance + config.authority_weight * (trust - 0.5)
                  + config.freshness_weight * freshness + bonus)
         metadata = f"{item.title or ''} {item.snippet or ''}".casefold()
+        status = temporal.timing(metadata, target)
+        score += status.score + .4 * temporal.version_match(request.query, item.title or "")
+        if status.reason:
+            timing += f". {status.reason}"
         matches = terms.intersection(re.findall(r"\w+", metadata))
         if matches:
             evidence += f". Title or snippet matches {len(matches)}/{len(terms)} query terms"

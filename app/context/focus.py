@@ -8,10 +8,12 @@ import re
 from collections import Counter
 from dataclasses import dataclass, replace
 
-from app.context.slicing import Piece, count_tokens, one_line, shorten
+from app.context import temporal
+from app.context.slicing import Piece, count_tokens, one_line, shorten, split_text
 
 EXCERPT_TOKENS = 180
-WHOLE_TOKENS = 340      # slices up to this size are offered whole
+FOCUSED_TOKENS = 80    # avoid cutting already compact evidence
+WHOLE_TOKENS = 340      # fallback threshold without a body match
 MERGED_TOKENS = 380     # a page up to this size is offered as one slice
 SMALL_PAGE = 1500       # all slices of a page up to this size are listed, when they are few
 MAX_SMALL = 6
@@ -96,23 +98,51 @@ def day_in(text: str) -> tuple[int, int, int] | None:
 
 
 def as_of(query: str) -> tuple[int, int, int] | None:
-    match = AS_OF.search(query) if VERSIONS.search(query) else None  # a balance sheet also has an "as of" day
+    if not VERSIONS.search(query):
+        return None
+    if temporal.AS_OF.search(query):
+        day = temporal.cutoff(query)
+        return day_in(day) if day else None
+    match = AS_OF.search(query)  # retain month-only release queries
     return day_in(match[1]) if match else None
 
 
+QUOTATION = re.compile(r'“[^”\n]+”|"[^"\n]+"')
+
+
 def units(content: str) -> list[tuple[int, int]]:
-    """(start, end) of each line; long lines are cut into sentences."""
+    """Stable source offsets. Keep rows and short quoted passages intact."""
     found, at = [], 0
+
+    def add(start: int, end: int):
+        # Leave room on either side of a match in a long unpunctuated record.
+        text = content[start:end]
+        if count_tokens(text) <= EXCERPT_TOKENS:
+            found.append((start, end))
+            return
+        for chunk in split_text(text, EXCERPT_TOKENS // 4, (" ",)):
+            found.append((start, start + len(chunk)))
+            start += len(chunk)
+
     for line in content.split("\n"):
         end = at + len(line)
-        if line.strip():
+        if line.startswith("|"):
+            found.append((at, end))
+        elif line.strip():
             start = at
-            if len(line) > 240 and not line.startswith("|"):
+            if len(line) > 240:
+                quotes = iter(QUOTATION.finditer(line))
+                quote = next(quotes, None)
                 for gap in SENTENCE.finditer(line):
-                    if not ABBREVIATION.search(line[start - at:gap.start()][-12:]):
-                        found.append((start, at + gap.start() + len(gap[0].rstrip())))
+                    while quote and quote.end() <= gap.start():
+                        quote = next(quotes, None)
+                    stop = gap.start() + len(gap[0].rstrip())
+                    if quote and quote.start() < stop < quote.end():
+                        continue
+                    if not ABBREVIATION.search(line[max(start - at, gap.start() - 12):gap.start()]):
+                        add(start, at + stop)
                         start = at + gap.end()
-            found.append((start, end))
+            add(start, end)
         at = end + 1
     return found
 
@@ -130,11 +160,14 @@ def is_rows(texts: list[str]) -> bool:
 
 def head_rows(texts: list[str]) -> int:
     """How many leading units name the table, its units and its columns."""
-    for number, text in enumerate(texts[:8]):
+    for number, text in enumerate(texts):
         if re.match(r"\|(?: --- \|)+$", text):
             return number + 1
     count = 0
     for text in texts[:7]:
+        if (text.startswith("| ") and re.search(r" \| [−+-]?\d+(?:\.\d+)?%? \|", text)
+                and not re.search(r"\b(?:19|20)\d\d\b", text)):
+            break
         if re.search(r"[A-Za-z].*\s\$?\(?\d{1,3}(?:,\d{3})+|[A-Za-z].*\s\d+(?:\s+\d+){2,}", text):
             break
         count += 1
@@ -273,33 +306,44 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
     found = [terms(text) for text in texts]
     size = [count_tokens(text) + 1 for text in texts]
     rows = is_rows(texts)
-    if piece.tokens <= WHOLE_TOKENS and not rows:
+    # A heading may echo the entire question. Reward terms occurring together
+    # in a substantive line of the body, independently of the heading.
+    heading = piece.title.rsplit(" > ", 1)[-1]
+    matches = [
+        value(words, weights) if text != heading and (len(text.split()) >= 5 or FIGURE.search(text)) else 0
+        for text, words in zip(texts, found)
+    ] if not rows else []
+    body = max(matches, default=0)
+    whole_limit = FOCUSED_TOKENS if body else WHOLE_TOKENS
+    if piece.tokens <= whole_limit and not rows:
         words = [t for text in found for t in text]
         mark = value(words, weights)
         if weights.ruling and any(HELD.search(text) for text in texts):
             mark *= held(weights, any(OWN_WORDS.search(text) for text in texts)) if not any(SYLLABUS.match(text) for text in texts) else .5
         if len(texts) > 15 and sum(len(text.split()) < 5 for text in texts) > .7 * len(texts):
             mark *= .5  # a list of contents names everything and says nothing
-        return mark + .35 * title, piece
+        return mark + .35 * title + .5 * body, piece
 
     if rows:
         head = head_rows(texts)
-        while head and sum(size[:head]) > EXCERPT_TOKENS * .6:
+        while head and not texts[head - 1].startswith("| --- |") and sum(size[:head]) > EXCERPT_TOKENS * .6:
             head -= 1
         room = EXCERPT_TOKENS - sum(size[:head])
         scores = [value(words, weights) * row_fit(text, weights) for words, text in zip(found, texts)]
         if weights.until:
             scores = up_to(texts, scores, weights)
-        keep, covered = [], Counter()
+        keep = []
         for i in sorted(range(head, len(texts)), key=lambda i: (-scores[i], i)):
             if scores[i] <= 0:
                 break
-            if keep and scores[i] < .3 * scores[keep[0]] and (weights.until or not asked_by_name(texts[i], weights)):
+            if keep and scores[i] < .4 * scores[keep[0]] and (weights.until or not asked_by_name(texts[i], weights)):
                 continue
-            if size[i] <= room:
+            # A wide matching row is indivisible. Keep its column names
+            # and the complete row even if it exceeds the soft target.
+            if not keep or size[i] <= room:
                 keep.append(i)
                 room -= size[i]
-                covered.update(found[i])
+        matched = bool(keep)
         # Rows right around the best match show what it belongs to.
         around = [keep[0] - 1, keep[0] + 1] if keep and not weights.until else [] if keep else range(head, len(texts))
         for i in around:
@@ -310,18 +354,19 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
         best = sorted((scores[i] for i in keep), reverse=True)
         top = value([t for i in range(head) for t in found[i]], weights)
         score = 1.2 * sum(best[:1]) + .5 * sum(best[1:3]) + .5 * top
-        if piece.tokens <= WHOLE_TOKENS and not weights.until:
+        if piece.tokens <= (FOCUSED_TOKENS if matched else WHOLE_TOKENS) and not weights.until:
             return score + .35 * title, piece
     else:
         best, numbers = (-1.0, 0), [0]
         for start in range(len(texts)):
-            used, words = 0, []
+            used, words, strongest = 0, [], 0
             for end in range(start, len(texts)):
                 if used + size[end] > EXCERPT_TOKENS and used:
                     break
                 used += size[end]
                 words += found[end]
-                mark = value(words, weights)
+                strongest = max(strongest, matches[end])
+                mark = value(words, weights) + .5 * strongest
                 if weights.birth and any(BORN.search(texts[i]) for i in range(start, end + 1)):
                     mark = mark * 1.3 + 4
                 if weights.ruling and any(HELD.search(texts[i]) for i in range(start, end + 1)):
@@ -330,7 +375,8 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
                     mark *= .4
                 if (mark, -used) > best:
                     best, numbers = (mark, -used), list(range(start, end + 1))
-        # Use what is left of the budget on the sentences around it.
+        # Keep adjacent conditions and antecedents without filling the
+        # budget with unrelated neighbours. Opinions may need more context.
         used = sum(size[i] for i in numbers)
         limit = EXCERPT_TOKENS * (1.2 if weights.ruling else .65)  # a holding needs its reasons
         grew = True
@@ -340,7 +386,7 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
                 if 0 <= i < len(texts) and used + size[i] <= limit:
                     numbers = sorted([*numbers, i])
                     used += size[i]
-                    grew = True
+                    grew = weights.ruling or not body
         score = best[0]
     part = cut(piece, spec(numbers)) if len(numbers) < len(texts) else None
     return score + .35 * title, part or piece
@@ -350,7 +396,10 @@ def outline(pieces: tuple[Piece, ...], query: str, complete: bool = False) -> tu
     """Best first, and whether anything was left out. With complete=True a small page is not shortened."""
     ruling = bool(CASE.match(query))
     holding = bool(re.search(r"\bh[oe]ld(?:s|ing)?\b|\bconclu", query, re.I))
+    target = temporal.cutoff(query)
     query = core(query)
+    if not VERSIONS.search(query):
+        query = temporal.AS_OF.sub(" ", query)
     weights = replace(weigh(pieces, query), ruling=ruling, holding=holding,
                       birth=bool(re.search(r"\bbirth|\bborn\b", query)))
     small = sum(piece.tokens for piece in pieces) <= SMALL_PAGE
@@ -361,6 +410,8 @@ def outline(pieces: tuple[Piece, ...], query: str, complete: bool = False) -> tu
     opinion = next((place for place, piece in enumerate(pieces) if weights.ruling and re.search(
         r"\bdelivered the opinion of the court\b", piece.content, re.I)), 0)
     scored = []
+    times = {}
+    requested_version = temporal.VERSION.search(query)
     for place, piece in enumerate(pieces):
         score, part = excerpt(piece, weights)
         if tabular and (piece.kind == "table" or "Page " == piece.title[:5] and is_rows(
@@ -372,11 +423,25 @@ def outline(pieces: tuple[Piece, ...], query: str, complete: bool = False) -> tu
             score = (score * 1.3 + 4) * (1.8 if place < 6 else 1)  # the main prices come first
         if figures and place < 20 and part.kind == "table" and FIGURE.search(part.content):
             score += 6
-        if not small and part.tokens < 25 and part.kind == "section" or re.search(r"\[Page\]", part.content[:300]):
+        brief = not small and part.tokens < 25 and part.kind == "section"
+        if (brief and not FIGURE.search(part.content)) or re.search(r"\[Page\]", part.content[:300]):
             score *= .4  # a bare heading, or the running head of a printed page
         if place < opinion:
             score *= .4  # the summary before the opinion is not the ruling's own words
+        if requested_version:
+            score *= 1 + .6 * temporal.version_match(query, piece.title)
+        if score > 0 and target and piece.kind == "section":
+            status = temporal.timing(piece.content, target)
+            if status.excluded:
+                score *= .1
+            elif status.start:
+                times[place] = status.start
+                score *= 1.25
         scored.append((-score, place, piece if small and complete else part))
+    if times:
+        latest = max(times.values())
+        scored = [(score * 1.25 if times.get(i) == latest else score, i, part)
+                  for score, i, part in scored]
     scored.sort(key=lambda row: row[:2])
     ranked = [piece for _, _, piece in scored]
     if small and len(ranked) <= MAX_SMALL:

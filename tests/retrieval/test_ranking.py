@@ -84,11 +84,12 @@ def test_authority_is_separate_from_relevance():
         SearchCandidate(url="https://agency.gov/b", relevance_score=0.79),
         SearchCandidate(url="https://blog.example/c", relevance_score=0.1),
     ]
-    results = ranked(items)
+    assert all(result.trust == .5 for result in ranked(items))
+    results = ranked(items, authority_by_host={"agency.gov": .65})
     assert results[0].url == items[1].url
     assert results[1].trust == results[2].trust == 0.5
     assert results[0].trust == 0.65
-    assert ranked(items, authority_weight=0)[0].url == items[0].url
+    assert ranked(items, authority_by_host={"agency.gov": .65}, authority_weight=0)[0].url == items[0].url
     assert ranked(items, authority_by_host={"agency.gov": 0.2})[0].url == items[0].url
 
 

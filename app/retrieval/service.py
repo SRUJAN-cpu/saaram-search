@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
 
+from app.context.focus import terms
 from app.contracts import ErrorReply, FindReply, FindRequest
 from app.retrieval import citations, wikipedia
 from app.retrieval.benchmark import BenchmarkProvider
@@ -10,7 +11,7 @@ from app.retrieval.ranking import RankingConfig, age_window, rank, role_evidence
 from app.retrieval.roles import intent_for, subject_query
 from app.retrieval.selection import complements
 from app.retrieval.tavily import TavilyProvider
-from app.retrieval.verify import CHECKED, Found, verify
+from app.retrieval.verify import CHECKED, Found, share, verify
 
 MAX_RESULTS = 3       # every result costs the reader tokens
 TITLE_CHARS = 60
@@ -70,29 +71,36 @@ async def checked(request: FindRequest, candidates: list[SearchCandidate], reply
         item = source[result.url]
         score = item.relevance_score if item.relevance_score is not None else 1 / (place + 1)
         bonus, _ = role_evidence(item, role, config)
-        base = .35 * score + .3 * (result.trust - .5) - .01 * place + bonus
-        found.append(Found(result, base, item.snippet or "", window=window,
+        base = .35 * score - .01 * place + bonus
+        found.append(Found(result, base, item.snippet or "", window=window, authority_weight=config.authority_weight,
                            freshness_weight=config.freshness_weight, intent=role,
                            passage_weight=config.role_passage_weight))
     best = await verify(query, found, keep_locked=keep_locked)
     results = []
     # Only read passages can earn an extra slot, never an unverified snippet.
     picks = complements(request.query, [
-        item.passage if score > 0 and item.trust(query) > .3 else ""
+        item.body if not item.timing.excluded and score > 0 and item.trust > .3 else ""
         for score, item in best
     ], limit=MAX_RESULTS - 1)
     minimum = CLOSE * best[0][0] if best and best[0][0] >= CLEAR and not keep_locked else 0
     order = [0, *picks] if best else []
     order.extend(i for i, (score, _) in enumerate(best)
                  if i and i not in picks and (not minimum or score >= minimum))
+    asked = terms(query)
     for index in order[:MAX_RESULTS]:
-        score, item = best[index]
+        _, item = best[index]
         old = item.result
         title = old.title if len(old.title) <= TITLE_CHARS else old.title[:TITLE_CHARS - 1].rstrip() + "…"
         evidence = "Page text" if item.passage else "Search listing"
+        if item.timing.reason:
+            evidence += f", {item.timing.reason}"
         if item.need:
             evidence += f" ({item.need})"
+        reason = item.authority.reason if item.authority else (
+            "configured host rating" if old.trust != .5 else "unverified source")
+        match = share(item.passage or f"{old.title} {item.snippet}", asked)
+        why = f"{evidence}, term match {match:.0%}. Trust reflects {reason}."
         results.append(old.model_copy(update={
-            "title": title, "trust": item.trust(query),
-            "why": f"{evidence}, match {min(1.0, max(0.0, score)):.2f}"}))
+            "title": title, "trust": item.trust,
+            "why": why[:300]}))
     return FindReply(results=results)

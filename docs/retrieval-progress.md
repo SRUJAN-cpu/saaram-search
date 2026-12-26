@@ -37,7 +37,7 @@ Set SAARAM_RANKING_JSON in the server environment or local .env to override the 
 The override map is empty by default. Use lowercase exact hostnames. Weights and ratings must be in [0, 1]. A zero weight disables that adjustment. Invalid settings fail validation before provider calls.
 
 1. Preserve provider relevance, using reciprocal provider position for missing scores. Add authority_weight × (trust − 0.5) and freshness_weight × age signal. Ties retain provider order.
-2. Trust is a source heuristic. Exact host overrides take precedence. The default .gov and .edu rating is 0.65, with 0.5 for other hosts. A domain rating cannot verify individual documents. Explanations give the rating basis, provider evidence and date status. Query-term overlap is descriptive only.
+2. Trust is a source heuristic. Every host starts at 0.5 unless an exact host rating is configured. Visible document evidence can adjust this prior. Query terms, role, provider score and freshness do not affect trust.
 3. Use only complete provider-reported dates. Tavily estimates publication or update time. Invalid or missing dates stay null. Never infer dates from URLs, titles, snippets or retrieval time.
 4. Treat max_age_days as a soft preference. Use recent_days for explicit recent-language queries without a window. Compare with UTC today. Within the window counts +1, outside counts −1. Unknown and future dates count zero. Ordinary queries without a window and explicit historical requests get no adjustment. Historical detection uses past years and English cues such as archived, version and as of. These cues take precedence over an age window.
 5. Compare URLs without tracking parameters, ordinary fragments or default ports. Preserve other query parameters, hash routes and path case. Collapse matching normalized titles and snippets of at least 80 characters when dates match. Keep the strongest original result. Use the host for missing titles and cap displayed titles at 512 characters. Return up to ten results within 64 KiB of serialized UTF-8 JSON, skipping oversized entries without rewriting URLs.
@@ -75,7 +75,33 @@ Shared startup tests previously showed intermittent httpx.ConnectTimeout. Coordi
 ## After practice run 4 (17 of 55)
 
 - An "as of" day only means "newest version up to that day" when the query is about releases or versions.
-- Official means the project's own host (`ruby-lang`, `djangoproject`), not any host that starts with a query word.
+- The earlier host heuristic looked for the project's own host (`ruby-lang`, `djangoproject`), not any host that starts with a query word.
 - Drafts, numbered mirrors, other languages, documentation of other versions and reports of another year rank lower.
 - `citations.py` adds the page where a well-known project lists its own releases. It holds addresses only, no answers.
 - Wikipedia is also searched for the name in the query, and titles that share no word with it are dropped.
+
+## Integrated evidence review
+
+The supplied 22/55 breakdown showed 0/9 for multi-page questions, 3/9 for citations and 9/15 for page size. No individual failure traces were available. Seven fictional regressions reproduced plausible causes. All seven failed before their respective fixes and passed afterward.
+
+- Verification now separates repeated section headings from body evidence when checking citations and choosing complementary pages. Full excerpts remain available for deduplication.
+- Targeted inspection favors substantive matches and avoids merging unrelated sections above 80 estimated tokens. Two queries can reopen distinct excerpts from one snapshot. Matching table rows retain headers and exact values even when one row exceeds the soft excerpt target.
+- The full offline suite passed 274 tests in 37.71 seconds including account, browser and injection tests. No live searches, practice attempts or final attempts were made. Official score impact remains unknown.
+
+## Temporal and version selection
+
+The source ranker and section selector use explicit calendar dates and version labels. An exact as-of day takes precedence. Current questions use the UTC date. Historical questions without a complete date avoid guessing a day. The public document date remains the declared modification date, falling back to publication when available. Effective and amendment dates are separate signals.
+
+Dated suspensions use an inclusive start and exclusive "until" end. "Through" includes the end day. An undated current status cannot establish a historical transition. The parser uses English labels and evaluates one version at a time. Multiple overlapping timelines within a single passage can be ambiguous.
+
+Fourteen offline temporal cases passed. The full suite passed 291 tests in 40.50 seconds. No practice, final or live search was run.
+
+## Source authority and copies
+
+For pages already read, assess up to 20,000 characters of visible prose. A named issuer on a notice, host and documentation heading agreement with technical details, measurement methods with figures, or a publication identifier with methods and results can raise trust. Dense repetition, commercial disclosures and unsupported promotional claims can lower it. These are heuristics. They cannot authenticate the issuer or verify research findings.
+
+Verified ranking adds six times authority_weight times the change from the host prior. This gives the default 0.2 weight a 0.36 ranking adjustment for a 0.30 trust change. A zero weight disables that adjustment. The response explains evidence and reports term overlap separately. No additional search or page requests are needed.
+
+For complete prose articles within the scan limit, collapse near copies sharing at least 80 percent of the larger set of five-word sequences when numeric values and negation counts agree. Retain the highest-ranked copy. Exact address and passage checks still apply.
+
+13 authority regression cases and 304 tests overall passed offline in the final suite (38.11 seconds). No live searches or official benchmark attempts were made.

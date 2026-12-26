@@ -17,12 +17,9 @@ def test_release_pages_and_english_addresses():
 
 
 def test_official_means_the_thing_itself():
-    from app.contracts import Result
-    from app.retrieval.verify import Found
-    def official(url, query):
-        return Found(Result(url=url, title="t", date=None, trust=.5, why="w"), .5).official(query)
-    assert official("https://www.ruby-lang.org/en/", "newest Ruby")
-    assert not official("https://patentcourt.org/x", "patent claim")
+    from app.retrieval.authority import named_site
+    assert named_site("https://www.ruby-lang.org/en/", "newest Ruby")
+    assert not named_site("https://patentcourt.org/x", "patent claim")
 
 
 def test_a_balance_sheet_date_is_not_a_version_question():

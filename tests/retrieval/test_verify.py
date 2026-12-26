@@ -6,8 +6,7 @@ import pytest
 from app.context import account
 from app.retrieval import service, wikipedia
 from app.retrieval.discovery import SearchCandidate
-from app.retrieval.verify import Found
-from app.contracts import Result
+from app.retrieval.authority import named_site
 from tests.context.conftest import served, web
 from tests.context.test_context import call
 
@@ -67,12 +66,11 @@ def test_wikipedia_is_added_and_optional(web, results):
     ("https://www.djangoproject.com/x", "Django latest LTS", True),
     ("https://go.dev/x", "newest Go release", True),
     ("https://golang.example.app/x", "newest Go release", False),
-    ("https://www.nps.gov/x", "statue", True),
+    ("https://www.nps.gov/x", "statue", False),
     ("https://cloudflare-deals.example.com/x", "Cloudflare", False),
 ])
-def test_official_hosts(url, query, official):
-    item = Found(Result(url=url, title="t", date=None, trust=.5, why="w"), .5)
-    assert item.official(query) == official
+def test_publisher_name_matches_host(url, query, official):
+    assert named_site(url, query) == official
 
 
 def test_huge_pages_are_listed_without_being_judged(web, results, monkeypatch):
@@ -230,3 +228,24 @@ def test_semantic_ranking_can_be_disabled(web, results, monkeypatch):
                        ("plans", "Additional seats are billed per unit each month.")]:
         add(web, results, f"https://example.org/{path}", PAGE.format("Northlake rental", text), .8)
     assert find("Northlake rental", role="finance")[0]["url"].endswith("/hours")
+
+
+def test_repeated_page_heading_cannot_substitute_for_a_claim(web, results):
+    query = "Orchid cooling interval"
+    add(web, results, "https://guide.example/index",
+        PAGE.format(query, "Visit the directory for links to our other articles."), .99)
+    add(web, results, "https://guide.example/manual",
+        PAGE.format("Maintenance", "Orchid cooling interval is 18 minutes after shutdown."), .61)
+    reply = find(query)
+    assert reply[0]["url"].endswith("/manual")
+
+
+def test_shared_comparison_heading_does_not_cover_missing_subject(web, results):
+    heading = "Coral and Jade delivery times"
+    for n in range(3):
+        add(web, results, f"https://shop.example/coral-{n}",
+            PAGE.format(heading, f"Coral delivery takes {n + 2} days in district {n}."), .94)
+    url = "https://shop.example/jade"
+    add(web, results, url, PAGE.format("Shipping", "Jade delivery takes seven days."), .55)
+    reply = find(heading)
+    assert url in [item["url"] for item in reply[:2]]

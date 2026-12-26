@@ -15,7 +15,7 @@
 - **HTTP 404/410** return a `not_found` warning, **401/403/407** a `login_required` warning, and other 4xx/5xx an `internal` error.
 - **Injection** wording is flagged by pattern and kept exactly as written. Hidden text is left out, with a warning. Patterns miss reworded attacks and can flag an article quoting one.
 - **`date`** is the modified date the page declares, else its published date, else null.
-- **Accounts** are accepted but never used or sent, because no trusted origin is configured.
+- **Accounts** are used only when the page and its `login_url` share one origin of the form `https://<site>-<token>.sites.hack.produck.dev`, as the organiser's guide describes (`app/context/account.py`). Login fills the site's own form. Cookies go to that origin only, and the browser never sees them. Pages read with an account are stored under a per-account key. Nothing is logged. A refused login gives a `login_required` warning and is not retried for a minute.
 - **JavaScript** runs only when the page source suggests scripts add content. `app/context/render.py` answers every browser request through the pinned fetcher; the browser itself sits behind a dead proxy, so anything missed fails closed. Other sites can be read but not posted to. WebRTC, WebSockets, service workers, iframes and popups are off.
 - **Charts**: exact values come from Chart.js and Highcharts. Other drawn charts give labels only, with a `partial` warning.
 - **`outdated`** is raised only when the page itself says so. Written dates count only when labelled and unambiguous.
@@ -24,7 +24,8 @@
 
 ## Open
 
-- Account login: needs the confirmed benchmark origin.
+- Logins that need JavaScript, and `cookie` values that are not in `name=value` form. The guide does not define the cookie format.
+- The guide now starts runs with `TEAM_NAME` and `EMAIL`; the runner in this repo still asks for `PASS`, so it needs a fresh download.
 
 ## Setup
 
@@ -34,4 +35,4 @@
 
 ## Evidence
 
-Tests run offline with `python -m pytest -q`, including real-browser tests on invented pages. Not yet run: a live public page through the pinned fetcher, and `run-benchmark.sh` (needs a working `/find`).
+Tests run offline with `python -m pytest -q`, including real-browser tests on invented pages. Not yet run: a live public page through the pinned fetcher, a login on a real test site, and `run-benchmark.sh` (needs a working `/find`).

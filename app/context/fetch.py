@@ -108,19 +108,29 @@ def decode(body: bytes, content_type: str) -> str:
     return body.decode("cp1252", "replace")
 
 
-async def fetch_raw(raw: str, **options) -> Raw:
-    """Raises Blocked (policy), FetchError (site) or TimeoutError. Only GET follows redirects."""
+async def fetch_raw(raw: str, session=None, **options) -> Raw:
+    """Raises Blocked (policy), FetchError (site) or TimeoutError. Only GET follows redirects.
+
+    With a session (account.Session), its cookies go to its own origin only, and a form post
+    may be answered by a redirect, which is then followed as a plain GET without the body.
+    """
     target = await validate_destination(raw)
     async with new_client() as client:
         for _ in range(MAX_HOPS + 1):
             try:
-                response = await send(client, target, **options)
+                cookies = session.header(target.url) if session else {}
+                response = await send(client, target, **options | {
+                    "headers": (options.get("headers") or {}) | cookies})
                 try:
+                    if session:
+                        session.store(response, target.url)
                     location = response.headers.get("location")
                     if response.status_code in REDIRECTS and location:
                         client.cookies.clear()
                         if options.get("method", "GET") != "GET":
-                            raise FetchError("Unexpected redirect")
+                            if session is None or response.status_code not in (301, 302, 303):
+                                raise FetchError("Unexpected redirect")
+                            options = {}
                         target = await validate_destination(location, redirect_from=target)
                         continue
                     body, truncated = await read_body(response)
@@ -132,8 +142,8 @@ async def fetch_raw(raw: str, **options) -> Raw:
     raise FetchError("Too many redirects")
 
 
-async def fetch(raw: str) -> Page:
-    got = await fetch_raw(raw)
+async def fetch(raw: str, session=None, **options) -> Page:
+    got = await fetch_raw(raw, session, **options)
     content_type = got.headers.get("content-type", "")
     media_type = content_type.partition(";")[0].strip().lower()
     text = "" if media_type == "application/pdf" else decode(got.body, content_type)

@@ -134,7 +134,7 @@ def test_missing_and_locked_are_not_silent(web, status, code):
 
 
 def test_login_form_and_app_shell(web, monkeypatch):
-    async def no_browser(page):
+    async def no_browser(page, session=None):
         raise service.render.Unavailable("No browser.")
     monkeypatch.setattr(service.render, "render", no_browser)
     web[SITE] = "<form><p>Sign in</p><input type=PASSWORD></form>"
@@ -171,7 +171,7 @@ def test_redirects_are_checked_each_hop(web):
     assert inspect("http://127.0.0.1/")["error"]["code"] == "blocked"
 
 
-def test_account_is_never_sent(web):
+def test_account_is_never_sent_to_other_sites(web):
     web[SITE] = ARTICLE
     marker = "private-marker"
     account = dict.fromkeys(["username", "password", "login_url", "cookie"], marker)

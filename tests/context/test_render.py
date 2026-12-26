@@ -52,7 +52,7 @@ def test_dynamic_forum(web):
 
 
 def test_plain_page_never_starts_browser(web, monkeypatch):
-    async def fail(page):
+    async def fail(page, session=None):
         raise AssertionError
     monkeypatch.setattr(render, "render", fail)
     web[SITE] = "<p>Short but complete.</p>"

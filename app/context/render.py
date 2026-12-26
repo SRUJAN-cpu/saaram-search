@@ -1,7 +1,8 @@
 """Run a page's scripts in a browser that has no network of its own.
 
 Every request the page makes is intercepted and answered by the checked, IP-pinned fetcher.
-Anything not intercepted meets a dead proxy, so a gap fails closed. Accounts are never used.
+Anything not intercepted meets a dead proxy, so a gap fails closed. With an account, the browser
+never holds its cookies: the fetcher adds them, for that site only, and the page may only read.
 """
 import asyncio
 import os
@@ -62,8 +63,8 @@ class Unavailable(Exception):
 class Gate:
     """Answers the browser's requests; the page itself comes from the copy already fetched."""
 
-    def __init__(self, page: web.Page, budget: deadline.Deadline):
-        self.page, self.budget = page, budget
+    def __init__(self, page: web.Page, budget: deadline.Deadline, session=None):
+        self.page, self.budget, self.session = page, budget, session
         self.requests = self.bytes = 0
         self.origin = self.origin_of(page.url)
 
@@ -97,11 +98,12 @@ class Gate:
             raise Blocked
         # Reads may go anywhere public. Other methods stay on the page's own site.
         own_site = self.origin_of(request.url) == self.origin
-        if request.method != "GET" and not (request.method == "POST" and own_site):
+        may_post = own_site and self.session is None
+        if request.method != "GET" and not (request.method == "POST" and may_post):
             raise Blocked
         headers = {k: v for k, v in request.headers.items() if k in PASS_ON}
-        got = await web.fetch_raw(request.url, method=request.method, headers=headers,
-                                  content=request.post_data_buffer)
+        got = await web.fetch_raw(request.url, self.session, method=request.method,
+                                  headers=headers, content=request.post_data_buffer)
         self.bytes += len(got.body)
         await route.fulfill(status=got.status, body=got.body, headers={
             k: v for k, v in got.headers.items() if k not in DROP_HEADERS})
@@ -132,7 +134,7 @@ async def settle(tab, seconds: float):
         pass  # use what has loaded
 
 
-async def render(page: web.Page) -> tuple[str, str]:
+async def render(page: web.Page, session=None) -> tuple[str, str]:
     """Return (HTML after scripts ran, final URL). Raises Unavailable; never Blocked."""
     try:
         from playwright.async_api import async_playwright
@@ -155,7 +157,7 @@ async def render(page: web.Page) -> tuple[str, str]:
                         user_agent=web.HEADERS["User-Agent"])
                     await context.add_init_script(NO_SIDE_CHANNELS)
                     await context.route_web_socket("**/*", lambda socket: socket.close())
-                    await context.route("**/*", Gate(page, budget).handle)
+                    await context.route("**/*", Gate(page, budget, session).handle)
                     tab = await context.new_page()
                     context.on("page", lambda extra: asyncio.ensure_future(extra.close()))
                     started = asyncio.get_running_loop().time()

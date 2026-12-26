@@ -13,7 +13,7 @@ def served(content=b"", kind="text/html", status=200, **headers):
 
 @pytest.fixture
 def web(monkeypatch):
-    """Serve `pages` (URL -> HTML or served(...)) through the real fetcher."""
+    """Serve `pages` (URL -> HTML, served(...) or a function of the request) through the real fetcher."""
     pages, seen = {}, []
 
     async def resolve(host, port, type):
@@ -27,6 +27,8 @@ def web(monkeypatch):
         assert request.extensions["sni_hostname"] == request.headers["host"].split(":")[0]
         seen.append((url, request))
         page = pages.get(url, served(status=404))
+        if callable(page):
+            page = page(request)
         if isinstance(page, str):
             page = served(page.encode(), "text/html; charset=utf-8")
         status, headers, content = page

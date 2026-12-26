@@ -1,6 +1,8 @@
 """Derive discovery text and lexical role evidence without mutating FindRequest."""
+import re
 import unicodedata
 
+from app.context.focus import FILLER
 from app.contracts import FindRequest
 
 
@@ -23,7 +25,12 @@ def role_terms(role: str | None) -> set[str]:
 
 def discovery_query(request: FindRequest) -> str:
     role = " ".join((request.role or "").split())
-    return f"{request.query} {concern(role) or role}" if role else request.query
+    if not role:
+        return request.query
+    side = concern(role)
+    # "launch review" says why somebody asks, and only finds software review sites.
+    subject = " ".join(FILLER.sub(" ", request.query).split()) if side else ""
+    return f"{subject or request.query} {f'{side} official documentation' if side else role}"
 
 
 # A department asks for its own side of a subject, which rarely uses the department's name.

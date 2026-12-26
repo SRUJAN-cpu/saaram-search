@@ -34,7 +34,8 @@ def everything(reply, url=SITE):
     return "\n".join(open_(s["slice_id"], url)["content"] for s in reply["outline"])
 
 
-def test_dynamic_forum(web):
+def test_dynamic_forum(web, monkeypatch):
+    monkeypatch.setattr("app.context.focus.MERGED_TOKENS", 0)
     web[SITE] = script("""
       fetch('/api/threads').then(r => r.json()).then(all => {
         root.innerHTML = all.map(t => `<h2>${t.title}</h2><p>${t.text}</p>`).join('');

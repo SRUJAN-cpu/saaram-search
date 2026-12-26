@@ -171,7 +171,7 @@ def parse(page: web.Page, stop: float = float("inf")) -> Document:
 
 def page_warnings(page: web.Page, document: Document,
                   render_note: str | None = "") -> tuple[Warning, ...]:
-    """render_note is None once scripts ran and added content."""
+    """A nonempty note describes incomplete rendering, even with readable static text."""
     found = []
 
     def warn(code, detail):
@@ -190,10 +190,11 @@ def page_warnings(page: web.Page, document: Document,
         warn("login_required", "The page says a login is needed to see the rest.")
     if page.truncated:
         warn("partial", "The page was too long to load fully; the end is missing.")
-    if page.status < 400 and "login_required" not in {w.code for w in found} and (
+    if render_note:
+        warn("partial", render_note)
+    elif page.status < 400 and "login_required" not in {w.code for w in found} and (
             not tokens if render_note is None else looks_like_app_shell(page, document, tokens)):
-        warn("partial", "Almost no text was found; content may be missing. "
-                        + (render_note or ""))
+        warn("partial", "Almost no text was found; content may be missing.")
     if document.truncated:
         warn("partial", "The PDF was too long to read in time; later pages are missing.")
     if document.next_page:
@@ -224,11 +225,12 @@ async def with_javascript(page: web.Page, document: Document, session=None):
         source, address, more = await render.render(page, session)
     except render.Unavailable as exc:
         return page, document, str(exc)
-    ran = replace(page, text=source, url=address, truncated=page.truncated or more)
+    ran = replace(page, text=source, url=address)
+    note = "Rendering stopped before the page finished loading." if more else None
     result = await asyncio.to_thread(parse, ran)
     if total(result) > total(document):
-        return ran, result, None
-    return page, document, "Running its scripts added nothing."
+        return ran, result, note
+    return page, document, note or ""
 
 
 async def load(raw: str, account: Account | None = None, scripts: bool = True) -> Snapshot | None:

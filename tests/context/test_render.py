@@ -181,3 +181,15 @@ def test_sparse_chart_series_keep_their_own_categories(web):
     assert "|  | East (kW) | West (kW) |" in content
     assert "| May | 0 |  |" in content
     assert "| June | 9 | -3.25 |" in content
+
+
+def test_timeout_after_dynamic_content_keeps_captured_text(web, monkeypatch):
+    async def interrupted(tab, gate, seconds):
+        await tab.evaluate("root.innerHTML = '<p>First visible reply.</p>'")
+        raise TimeoutError
+
+    monkeypatch.setattr(render, "settle", interrupted)
+    web[SITE] = script("root.textContent = 'Starting'")
+    reply = inspect()
+    assert "First visible reply." in everything(reply)
+    assert "partial" in codes(reply)

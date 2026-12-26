@@ -394,3 +394,33 @@ def test_as_of_date_picks_the_release_of_that_time(web, query, row):
     web[SITE] = f"<h1>History</h1><table><tr><th>Date</th><th>Version</th></tr>{rows}</table>"
     content = open_(inspect(query=query)["outline"][0]["slice_id"])["content"]
     assert row in content and "2026-05-05" not in content
+
+
+FILING = "| ($ in millions) |  |  |\n| At December 31: | 2023 | 2022 |\n" + "\n".join(
+    f"| {name} | {n},{n}00 | {n},{n}50 |" for n, name in enumerate(
+        ["Cash held abroad", "Restricted funds", "Marketable papers", "Trade receivables", "Inventory",
+         "Prepaid expenses and other things", "Total current assets", "Land and buildings", "Goodwill",
+         "Patents and brands", "Long-term notes given to customers", "Deferred taxes", "Other sundry assets",
+         "Investments in partners", "Leases of offices", "Tools and machines", "Vehicles for deliveries"], 101))
+
+
+def test_rows_of_a_filing_without_a_separator_line():
+    from app.context import focus
+    from app.context.slicing import Piece
+    piece = Piece(slice_id="table-1", kind="table", title="Balance sheet", content=FILING, tokens=900)
+    best, _ = focus.outline((piece,) * 1 + tuple(Piece(slice_id=f"s-{n}", kind="section", title="Notes",
+                            content="Words about nothing. " * 90, tokens=400) for n in range(4)),
+                            "balance sheet Inventory Total current assets December 31 2023")
+    assert "Inventory" in best[0].content and "Total current assets" in best[0].content
+    assert "Vehicles" not in best[0].content
+
+
+def test_the_day_before_the_newest_and_no_previews():
+    from app.context import focus
+    rows = ["| Version | Released | End of support |", "| --- | --- | --- |", "| 3.5.0-preview1 | 2025-04-18 | - |",
+            "| 3.4.1 | 2024-12-25 | - |", "| 3.4.0 | 2024-12-25 | 2028-03-31 |", "| 3.3.0 | 2023-12-25 | 2027-03-31 |"]
+    query = "previous to newest initial release as of June 1 2025"
+    weights = focus.weigh((), query)
+    scores = focus.up_to(rows, [1.0] * len(rows), weights)
+    assert max(range(len(rows)), key=scores.__getitem__) == 5
+    assert not focus.begun("| A | End of life |\n| --- | --- |\n| 1 | 2024-01-01 |", (2025, 1, 1))

@@ -51,11 +51,9 @@ def test_only_locked_pages_are_still_listed(web, results):
 def test_wikipedia_is_added_and_optional(web, results):
     base = "https://en.wikipedia.org/wiki/Flying_shuttle"
     web[base] = PAGE.format("Flying shuttle", "The loom shuttle was patented in 1733 by John Kay.")
-    words = "loom shuttle patented"
-    for text in (words, words.replace(" ", " OR ")):
-        url = wikipedia.API + wikipedia.urlencode({"action": "query", "list": "search", "format": "json",
-                                                   "srlimit": 4, "srsearch": text})
-        web[url] = served(json.dumps({"query": {"search": [{"title": "Flying shuttle"}]}}).encode(), "application/json")
+    url = wikipedia.API + wikipedia.urlencode({"action": "query", "list": "search", "format": "json",
+                                               "srlimit": 4, "srsearch": "loom shuttle patented"})
+    web[url] = served(json.dumps({"query": {"search": [{"title": "Flying shuttle"}]}}).encode(), "application/json")
     assert [r["url"] for r in find()] == [base]
     web[url] = served(b"not json", "application/json")
     assert find() == []
@@ -97,6 +95,33 @@ def test_ruling_beats_pages_about_it(web, results):
     assert reply[0]["url"] == "https://court.example/case"
 
 
+def test_a_described_person_is_looked_up(web, results, monkeypatch):
+    from app.retrieval import wikipedia
+
+    async def titles(search):
+        return ["Loom Tower", "Ada Weaver"] if search.startswith("Ada Weaver") else []
+
+    monkeypatch.setattr(wikipedia, "titles", titles)
+    web["https://en.wikipedia.org/wiki/Ada_Weaver"] = PAGE.format(
+        "Ada Weaver", "Ada Weaver (3 May 1801 – 9 June 1870) was an engineer. She was born in 1801 in Leeds and "
+        "built the Loom Tower, which is named for her. " + "She also wrote about bridges and looms. " * 8)
+    add(web, results, "https://towers.example/a", PAGE.format(
+        "Loom Tower", "The Loom Tower is named after the engineer Ada Weaver. " + "It is tall and made of iron. " * 12), .8)
+    reply = find("birth year of the engineer the Loom Tower is named for")
+    assert reply[0]["url"] == "https://en.wikipedia.org/wiki/Ada_Weaver"
+
+
+def test_a_guessed_page_that_cannot_be_read_is_not_listed(web, results, monkeypatch):
+    from app.retrieval import wikipedia
+
+    async def titles(search):
+        return ["Ada Weaver"]
+
+    monkeypatch.setattr(wikipedia, "titles", titles)
+    web["https://en.wikipedia.org/wiki/Ada_Weaver"] = served(status=404)
+    add(web, results, "https://towers.example/a", PAGE.format(
+        "Loom Tower", "The Loom Tower is named after the engineer Ada Weaver. " + "It is tall and made of iron. " * 12), .8)
+    assert [r["url"] for r in find("birth year of the engineer the Loom Tower is named for")] == ["https://towers.example/a"]
 def test_distinct_evidence_survives_candidate_and_result_cutoffs(web, results):
     for i in range(12):
         add(web, results, f"https://loom.example/rates/{i}", PAGE.format(
@@ -249,3 +274,14 @@ def test_shared_comparison_heading_does_not_cover_missing_subject(web, results):
     add(web, results, url, PAGE.format("Shipping", "Jade delivery takes seven days."), .55)
     reply = find(heading)
     assert url in [item["url"] for item in reply[:2]]
+
+
+def test_wikipedia_is_left_alone_after_it_asks_us_to_slow_down(web, results, monkeypatch):
+    monkeypatch.setattr(wikipedia, "_paused_until", 0.0)
+    url = wikipedia.API + wikipedia.urlencode({"action": "query", "list": "search", "format": "json",
+                                               "srlimit": 4, "srsearch": "loom shuttle patented"})
+    web[url] = served(b"slow down", "text/plain", status=429)
+    find()
+    find()
+    assert [address for address, _ in web["seen"]].count(url) == 1
+    monkeypatch.setattr(wikipedia, "_paused_until", 0.0)

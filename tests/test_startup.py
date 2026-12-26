@@ -28,13 +28,13 @@ def test_start(cli):
                 assert server.poll() is None
                 try:
                     response = client.post(f"http://{HOST}:{port}/inspect", json={
-                        "contract": "agent-search/1", "url": "https://example.org", "query": "",
+                        "contract": "agent-search/1", "url": "http://127.0.0.1/", "query": "",
                     })
                 except httpx.ConnectError:
                     time.sleep(0.05)
                     continue
                 assert response.status_code == 200
-                assert response.json()["error"]["code"] == "unsupported"
+                assert response.json()["error"]["code"] == "blocked"
                 return
             pytest.fail("Loopback startup timed out")
     finally:

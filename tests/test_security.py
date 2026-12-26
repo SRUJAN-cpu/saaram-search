@@ -24,6 +24,8 @@ def test_fixture_only(fictional_search, local_transport):
     "http://[::1]", "http://127.0.0.1", "http://169.254.169.254/",
     "http://[::ffff:127.0.0.1]/", "http://224.0.0.1/", "http://100.64.0.1",
     "http://10.0.0.1/", "http://[fd00::1]/", "https://example.org:0/",
+    "http://[64:ff9b::7f00:1]/", "http://[64:ff9b::a00:1]/", "http://[64:ff9b::a9fe:a9fe]/",
+    "http://[64:ff9b::6440:1]/", "http://[64:ff9b:1::808:808]/",
 ])
 def test_blocked(raw):
     with pytest.raises(Blocked):
@@ -52,3 +54,8 @@ def test_each_hop(monkeypatch):
         with pytest.raises(Blocked):
             await validate_destination(origin)
     asyncio.run(check())
+
+
+def test_nat64_is_judged_by_its_ipv4_address():
+    found = asyncio.run(validate_destination("https://[64:ff9b::808:808]/"))
+    assert found.addresses == ("64:ff9b::808:808",)

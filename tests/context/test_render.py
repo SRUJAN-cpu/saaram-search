@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from app.context import render
+from app.context import fetch, render
 from app.context.fetch import Page
 from app.core import deadline
 from tests.context.conftest import served
@@ -115,6 +115,47 @@ def test_chart_values_are_recovered(web):
     assert opened["content"].split("\n") == [
         "|  | Kg |", "| --- | --- |", "| Jan | 12.5 |", "| Feb | 9 |"]
     assert chart["title"] == "Yarn sold" and opened["warnings"] == []
+
+
+SCROLL = """let page = 0, busy = false;
+  const more = async () => { if (busy || page >= LAST) return; busy = true;
+    const t = await (await fetch('/api?page=' + ++page)).text();
+    root.insertAdjacentHTML('beforeend', `<p style="height:900px">${t}</p>`); busy = false };
+  addEventListener('scroll', more); more();"""
+
+
+def slow_pages(web, monkeypatch, delay):
+    plain = fetch.new_client
+
+    def client():
+        made = plain()
+        send = made.send
+
+        async def late(request, **options):
+            if request.url.path == "/api":
+                await asyncio.sleep(delay)
+            return await send(request, **options)
+        made.send = late
+        return made
+    monkeypatch.setattr(fetch, "new_client", client)
+    for number in range(1, 400):
+        web[f"{SITE}api?page={number}"] = served(f"Reply {number}.".encode(), "text/plain")
+
+
+def test_infinite_scroll_loads_every_reply(web, monkeypatch):
+    slow_pages(web, monkeypatch, 0.45)
+    web[SITE] = script(SCROLL.replace("LAST", "6"))
+    reply = inspect()
+    text = everything(reply)
+    assert all(f"Reply {n}." in text for n in range(1, 7)) and reply["warnings"] == []
+
+
+def test_unfinished_scroll_is_admitted(web, monkeypatch):
+    monkeypatch.setattr(render, "MAX_SECONDS", 4.0)
+    slow_pages(web, monkeypatch, 0.2)
+    web[SITE] = script(SCROLL.replace("LAST", "399"))
+    reply = inspect()
+    assert "Reply 1." in everything(reply) and "partial" in codes(reply)
 
 
 def test_endless_page_returns_in_time(web, monkeypatch):

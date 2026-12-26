@@ -281,3 +281,30 @@ def test_pdf(web):
     assert piece["title"] == "Page 1" and "Recall notice" in open_(piece["slice_id"])["content"]
     web[SITE + "bad"] = served(b"%PDF nonsense", "application/pdf")
     assert inspect(SITE + "bad")["error"]["code"] == "internal"
+
+
+@pytest.mark.parametrize("failures,works", [(2, True), (99, False)])
+def test_failed_lookup_is_retried_and_not_called_blocked(web, monkeypatch, failures, works):
+    calls = []
+
+    async def lookup(self, host, port, type):
+        calls.append(host)
+        if len(calls) <= failures:
+            raise OSError("temporary failure in name resolution")
+        return [(None, None, None, None, ("8.8.8.8", port))]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", lookup)
+    web[SITE] = ARTICLE
+    reply = inspect()
+    assert ("outline" in reply) is works and len(calls) == 3
+    if not works:
+        assert reply["error"]["code"] == "internal" and "address" in reply["error"]["message"]
+
+
+def test_forbidden_address_is_never_retried(web, monkeypatch):
+    calls = []
+
+    async def lookup(self, host, port, type):
+        calls.append(host)
+        return [(None, None, None, None, ("10.0.0.1", port))]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", lookup)
+    assert inspect()["error"]["code"] == "blocked" and len(calls) == 1

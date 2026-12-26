@@ -14,6 +14,8 @@ from app.core.security import Blocked, parse_url
 MAX_REQUESTS = 120
 MAX_TOTAL_BYTES = 24 * 1024 * 1024
 MAX_SECONDS = 10.0
+MAX_SCROLLS = 25
+QUIET_SECONDS = 0.4  # no request in flight for this long counts as finished
 RESERVE_SECONDS = 3.0  # left for parsing and the reply
 SKIP = {"image", "media", "font", "websocket", "eventsource", "manifest", "ping", "texttrack"}
 PASS_ON = ("accept", "content-type", "x-requested-with", "origin", "referer")
@@ -65,7 +67,8 @@ class Gate:
 
     def __init__(self, page: web.Page, budget: deadline.Deadline, session=None):
         self.page, self.budget, self.session = page, budget, session
-        self.requests = self.bytes = 0
+        self.requests = self.bytes = self.pending = 0
+        self.changed = asyncio.get_running_loop().time()
         self.origin = self.origin_of(page.url)
 
     @staticmethod
@@ -73,7 +76,15 @@ class Gate:
         parsed = parse_url(url)
         return parsed.scheme, parsed.netloc
 
+    async def quiet(self, stop: float):
+        """Return once nothing has been in flight for a moment, or at `stop`."""
+        clock = asyncio.get_running_loop().time
+        self.changed = clock()
+        while clock() < stop and (self.pending or clock() - self.changed < QUIET_SECONDS):
+            await asyncio.sleep(0.05)
+
     async def handle(self, route):
+        self.pending += 1
         try:
             await self.answer(route)
         except asyncio.CancelledError:
@@ -83,6 +94,9 @@ class Gate:
                 await route.abort()
             except Exception:
                 pass
+        finally:
+            self.pending -= 1
+            self.changed = asyncio.get_running_loop().time()
 
     async def answer(self, route):
         deadline.current.set(self.budget)
@@ -109,33 +123,26 @@ class Gate:
             k: v for k, v in got.headers.items() if k not in DROP_HEADERS})
 
 
-async def settle(tab, seconds: float):
-    """Wait for quiet, then scroll while that keeps adding content."""
-    from playwright.async_api import TimeoutError as Slow
-
-    stop = asyncio.get_running_loop().time() + seconds
-
-    def left():
-        return max(1.0, (stop - asyncio.get_running_loop().time()) * 1000)
-
-    try:
-        await tab.wait_for_load_state("networkidle", timeout=left())
-        size = 0
-        for _ in range(4):
-            now = await tab.evaluate(
-                "() => { window.scrollTo(0, document.body.scrollHeight);"
-                " return document.body.innerText.length }")
-            if now <= size or left() < 700:
-                break
-            size = now
-            await tab.wait_for_timeout(300)
-            await tab.wait_for_load_state("networkidle", timeout=left())
-    except Slow:
-        pass  # use what has loaded
+async def settle(tab, gate: Gate, seconds: float) -> bool:
+    """Wait for quiet, then scroll while that keeps adding content. True if more was coming."""
+    clock = asyncio.get_running_loop().time
+    stop = clock() + seconds
+    size, grew = -1, False
+    for _ in range(MAX_SCROLLS):
+        await gate.quiet(stop)
+        now = await tab.evaluate("() => document.body.innerText.length")
+        grew = grew or 0 <= size < now
+        if clock() >= stop:
+            return grew  # scrolling was still adding content when time ran out
+        if now <= size:
+            return False
+        size = now
+        await tab.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+    return True
 
 
-async def render(page: web.Page, session=None) -> tuple[str, str]:
-    """Return (HTML after scripts ran, final URL). Raises Unavailable; never Blocked."""
+async def render(page: web.Page, session=None) -> tuple[str, str, bool]:
+    """Return (HTML after scripts ran, final URL, whether more was still loading). Raises Unavailable; never Blocked."""
     try:
         from playwright.async_api import async_playwright
     except ImportError:
@@ -157,13 +164,14 @@ async def render(page: web.Page, session=None) -> tuple[str, str]:
                         user_agent=web.HEADERS["User-Agent"])
                     await context.add_init_script(NO_SIDE_CHANNELS)
                     await context.route_web_socket("**/*", lambda socket: socket.close())
-                    await context.route("**/*", Gate(page, budget, session).handle)
+                    gate = Gate(page, budget, session)
+                    await context.route("**/*", gate.handle)
                     tab = await context.new_page()
                     context.on("page", lambda extra: asyncio.ensure_future(extra.close()))
                     started = asyncio.get_running_loop().time()
                     await tab.goto(page.url, wait_until="domcontentloaded", timeout=seconds * 700)
                     spent = asyncio.get_running_loop().time() - started
-                    await settle(tab, max(0.5, seconds - spent - 2))
+                    more = await settle(tab, gate, max(0.5, seconds - spent - 2))
                     await tab.evaluate(CHART_VALUES)
                     source, address = await tab.content(), tab.url
                 finally:
@@ -174,4 +182,4 @@ async def render(page: web.Page, session=None) -> tuple[str, str]:
             raise Unavailable("It may need JavaScript, and running it failed.") from None
     if len(source.encode("utf-8", "ignore")) > web.MAX_BYTES:
         raise Unavailable("It grew past the size limit when its scripts ran.")
-    return source, address
+    return source, address, more

@@ -143,7 +143,7 @@ def page_warnings(page: web.Page, document: Document,
     elif tokens < 600 and any(LOGIN_WALL.search(piece.content) for piece in document.pieces):
         warn("login_required", "The page says a login is needed to see the rest.")
     if page.truncated:
-        warn("partial", "The page was larger than the download limit; the end is missing.")
+        warn("partial", "The page was too long to load fully; the end is missing.")
     if page.status < 400 and "login_required" not in {w.code for w in found} and (
             not tokens if render_note is None else looks_like_app_shell(page, document, tokens)):
         warn("partial", "Almost no text was found; content may be missing. "
@@ -172,10 +172,10 @@ async def with_javascript(page: web.Page, document: Document, session=None):
     if not needed:
         return page, document, ""
     try:
-        source, address = await render.render(page, session)
+        source, address, more = await render.render(page, session)
     except render.Unavailable as exc:
         return page, document, str(exc)
-    ran = replace(page, text=source, url=address)
+    ran = replace(page, text=source, url=address, truncated=page.truncated or more)
     result = await asyncio.to_thread(parse, ran)
     if total(result) > total(document):
         return ran, result, None

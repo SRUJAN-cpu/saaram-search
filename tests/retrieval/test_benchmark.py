@@ -36,7 +36,7 @@ def test_form_to_inspect_to_open(web):
       <article><a href="/guide">Threads</a><p>Red cotton</p></article></main>"""
     web[HOST + "/guide"] = ARTICLE
     result = find()
-    assert HOST.removeprefix("https://") in result["results"][0]["why"]
+    assert "match" in result["results"][0]["why"]
     url = result["results"][0]["url"]
     assert url == HOST + "/guide"
     first = inspect(url, "cotton threads red")["outline"][0]

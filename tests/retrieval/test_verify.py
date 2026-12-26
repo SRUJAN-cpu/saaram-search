@@ -80,3 +80,20 @@ def test_huge_pages_are_listed_without_being_judged(web, results, monkeypatch):
     monkeypatch.setattr("app.retrieval.verify.judge", lambda *a: pytest.fail("Judged a huge page"))
     add(web, results, "https://good.example/a", PAGE.format("Loom", "Looms are wide."), .7)
     assert len(find()) == 1
+
+
+def test_real_test_beats_paid_list(web, results):
+    add(web, results, "https://list.example/a", PAGE.format(
+        "The best loom for a small shop", "The best loom for a small shop, each based on a real test. We may earn a commission."), .9)
+    add(web, results, "https://weaver.example/a", PAGE.format(
+        "Five looms", "I ran five looms in a small shop for a month and counted every broken thread."), .6)
+    assert find("best loom for a small shop, based on a real test")[0]["url"] == "https://weaver.example/a"
+
+
+def test_ruling_beats_pages_about_it(web, results):
+    name = "Loom v. Yarn, 536 F.3d 853"
+    add(web, results, "https://blog.example/case", PAGE.format(name, "The court held that weaving is protected speech."), .95)
+    add(web, results, "https://court.example/case", f"<title>{name}</title><p>{name}</p><p>JUDGE SILK delivered the opinion of the Court.</p>"
+        + "<p>The parties dispute the facts of the case at length.</p>" * 160 + "<p>We hold that weaving is protected speech.</p>", .6)
+    reply = find(name + " (8th Cir. 2008) weaving is protected speech")
+    assert reply[0]["url"] == "https://court.example/case"

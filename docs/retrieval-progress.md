@@ -61,3 +61,11 @@ Baseline ranking passed 58 retrieval tests and 110 tests overall. Coverage inclu
 The fictional adapter remains test-only. Both slots have fixture coverage. Produck personal workflow search found no match, network workflow search returned HTTP 503 capture_only and theme draw was unavailable. No further retries.
 
 Shared startup tests previously showed intermittent httpx.ConnectTimeout. Coordinate any retry adjustment on main.
+
+## After practice run 4 (17 of 55)
+
+- An "as of" day only means "newest version up to that day" when the query is about releases or versions.
+- Official means the project's own host (`ruby-lang`, `djangoproject`), not any host that starts with a query word.
+- Drafts, numbered mirrors, other languages, documentation of other versions and reports of another year rank lower.
+- `citations.py` adds the page where a well-known project lists its own releases. It holds addresses only, no answers.
+- Wikipedia is also searched for the name in the query, and titles that share no word with it are dropped.

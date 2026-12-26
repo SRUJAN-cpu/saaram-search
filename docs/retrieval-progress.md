@@ -80,6 +80,15 @@ Shared startup tests previously showed intermittent httpx.ConnectTimeout. Coordi
 - `citations.py` adds the page where a well-known project lists its own releases. It holds addresses only, no answers.
 - Wikipedia is also searched for the name in the query, and titles that share no word with it are dropped.
 
+## After practice run 5 (22 of 55)
+
+- `people.py` takes a second look for questions about a person who is only described ("the engineer the tower is
+  named for"). It takes the name from the pages read first, then offers that person's Wikipedia article and, for
+  Nobel questions, the Nobel Foundation's pages. They are read and ranked like any other page, and are listed only
+  if they could be read. It is skipped when less than 7.5 s are left.
+- "Year founded/opened/launched" prefers the sentence that holds the event and its year.
+- "Newest" and "previous to newest" now show only that release.
+- Lists that earn commissions are dropped when a first-hand test leads.
 ## Integrated evidence review
 
 The supplied 22/55 breakdown showed 0/9 for multi-page questions, 3/9 for citations and 9/15 for page size. No individual failure traces were available. Seven fictional regressions reproduced plausible causes. All seven failed before their respective fixes and passed afterward.
@@ -105,3 +114,35 @@ Verified ranking adds six times authority_weight times the change from the host 
 For complete prose articles within the scan limit, collapse near copies sharing at least 80 percent of the larger set of five-word sequences when numeric values and negation counts agree. Retain the highest-ranked copy. Exact address and passage checks still apply.
 
 13 authority regression cases and 304 tests overall passed offline in the final suite (38.11 seconds). No live searches or official benchmark attempts were made.
+
+## Both lines of work together
+
+The combined version keeps the page-based trust, dates and complementary sources, and adds the second look for people,
+event years and an official-host preference. That preference moves the rank only; trust never depends on the query.
+On 34 public facts in saved pages the first result held the fact 27 times on main, 26 times before it and 32 times now.
+
+## After practice run 6 (22 of 55)
+
+- A short page that has a table and text is read as one again, and a table stays whole when most rows fit equally well.
+- Pages with one section per release (such as Go's release history) lead with the release that is asked for.
+- Wikipedia is left out of "newest version" questions. A guessed English address is listed only once it was read.
+- Pages that document the very person asked about start ahead.
+- Answers from an RFC keep the neighbouring sentences and start at the entry that defines a named setting.
+
+## Live check after practice run 7
+
+- Wikipedia refused 68 of 152 searches. There is now one search per question, articles are addressed by name, and the
+  engine pauses for a minute when it is asked to slow down. The client names itself and this repository.
+- Pages with readable text that also load data by script (NobelPrize.org) are judged on that text instead of skipped.
+- For a role, a product's own pricing, limits or security page leads. The first price table of a page comes first.
+- Django, Go, Python and PostgreSQL questions about a dated release also read that release's own notes.
+
+## After practice run 8 (21 of 55, three questions lost to an interrupted run)
+
+- sec.gov refuses a client name with an address in it, so that form is sent to Wikimedia only.
+- The opening of a biography, with the dates of a life, answers birth questions.
+- A result about a release carries the date of that release.
+
+## Practice run 9: 23 of 55
+
+Best so far. Four questions got no reply because the connection to the benchmark dropped twice; three of them passed in run 8.

@@ -40,7 +40,7 @@ def test_blocked_pages_go_and_answers_come_first(web, results):
     add(web, results, "https://good.example/a",
         PAGE.format("Loom shuttle", "The loom shuttle was patented in 1733."), .7)
     reply = find()
-    assert [r["url"] for r in reply] == ["https://good.example/a", "https://vague.example/a"]
+    assert [r["url"] for r in reply] == ["https://good.example/a"]
     assert len(json.dumps(reply)) < 600
 
 

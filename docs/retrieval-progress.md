@@ -14,7 +14,7 @@ Missing key or unavailable provider returns unsupported. Destination denials, re
 
 ## Reading pages before listing them
 
-/find reads up to 10 leading candidates within 7 seconds, drops pages that refuse access and orders the rest by how well their own text answers the query. It lists at most 5 with short reasons, because every byte counts as reply tokens. Pages read here are cached, so /inspect is quick. Official hosts are preferred, social and homework sites are pushed down, and for a court case the ruling itself comes before pages about it. Wikipedia search is a second, optional public source. It is skipped for filings, rulings, release notes and pricing.
+/find reads up to 10 leading candidates within 7 seconds, drops pages that refuse access and orders the rest by how well their own text answers the query. It lists at most 3 with short reasons, because every byte counts as reply tokens. Pages read here are cached, so /inspect is quick. Official hosts are preferred, social and homework sites are pushed down, and for a court case the ruling itself comes before pages about it. Wikipedia search is a second, optional public source. It is skipped for filings, rulings, release notes and pricing. For a cited US ruling, the places that publish its text are worked out from the citation and read like any other candidate. Pages that sell rankings for a commission or say they are out of date are pushed down; first-hand tests move up when a test is asked for.
 
 ## Seeded discovery
 

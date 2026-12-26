@@ -6,10 +6,13 @@ from dataclasses import dataclass, replace
 from weakref import WeakValueDictionary
 
 from app.context import fetch as web
+import httpx
+
+from app.context import account as accounts
 from app.context import render
 from app.context.slicing import Document, Piece, parse_html, parse_pdf, parse_text
 from app.contracts import (
-    Error, ErrorReply, InspectReply, InspectRequest, OpenReply, OpenRequest, Slice, Warning,
+    Account, Error, ErrorReply, InspectReply, InspectRequest, OpenReply, OpenRequest, Slice, Warning,
 )
 from app.core import deadline
 from app.core.config import LIMITS
@@ -38,6 +41,9 @@ OUTDATED = re.compile(
     r"(?:is|has been|was)\s+(?:now\s+)?(?:superseded|outdated|out of date|obsolete|archived|"
     r"withdrawn|deprecated|replaced|no longer (?:maintained|current|updated|supported|in (?:effect|force)))"
     r"|\b(?:superseded|replaced) by (?:the )?(?:new|newer|updated|latest|current)\b", re.I)
+LOGIN_WALL = re.compile(r"\b(?:log|sign)[ -]?in (?:to|and) (?:view|see|read|access|continue|show)\b"
+                        r"|\b(?:only )?(?:visible|available) (?:only )?to (?:logged|signed)[ -]in\b",
+                        re.I)
 LOADING = re.compile(r"\bloading\b\s*(?:\.|…|$)", re.I | re.M)
 FETCHES_DATA = re.compile(r"\bfetch\s*\(|XMLHttpRequest|\baxios\b|\$\.(?:ajax|getJSON)"
                           r"|<canvas\b|highcharts", re.I)
@@ -65,7 +71,7 @@ class Snapshot:
 
 
 class Snapshots:
-    """In-memory, public pages only: accounts are never used, so nothing private is stored."""
+    """In-memory only. Pages read with an account are kept under a key only it can produce."""
 
     def __init__(self):
         self.items: OrderedDict[str, Snapshot] = OrderedDict()
@@ -134,6 +140,8 @@ def page_warnings(page: web.Page, document: Document,
     elif document.has_password_field and tokens < 300:
         warn("login_required", "The page shows a login form and little else; content is likely "
                                "behind it.")
+    elif tokens < 600 and any(LOGIN_WALL.search(piece.content) for piece in document.pieces):
+        warn("login_required", "The page says a login is needed to see the rest.")
     if page.truncated:
         warn("partial", "The page was larger than the download limit; the end is missing.")
     if page.status < 400 and "login_required" not in {w.code for w in found} and (
@@ -156,7 +164,7 @@ def page_warnings(page: web.Page, document: Document,
     return tuple(found)
 
 
-async def with_javascript(page: web.Page, document: Document):
+async def with_javascript(page: web.Page, document: Document, session=None):
     """Run scripts only when the page source suggests they add content."""
     needed = page.media_type in ("text/html", "application/xhtml+xml", "") and page.status < 400 and (
         looks_like_app_shell(page, document, total(document))
@@ -164,7 +172,7 @@ async def with_javascript(page: web.Page, document: Document):
     if not needed:
         return page, document, ""
     try:
-        source, address = await render.render(page)
+        source, address = await render.render(page, session)
     except render.Unavailable as exc:
         return page, document, str(exc)
     ran = replace(page, text=source, url=address)
@@ -174,22 +182,36 @@ async def with_javascript(page: web.Page, document: Document):
     return page, document, "Running its scripts added nothing."
 
 
-async def load(raw: str) -> Snapshot:
-    key = str(parse_url(raw).copy_with(fragment=None))
+async def load(raw: str, account: Account | None = None) -> Snapshot:
+    url = str(parse_url(raw).copy_with(fragment=None))
+    session = accounts.sessions.get(url, account)
+    key = f"{session.key} {url}" if session else url
     lock = snapshots.lock(key)
     async with lock:  # concurrent calls for one page share one download
         if found := snapshots.get(key):
             return found
-        page = await web.fetch(key)
+        if session:
+            await accounts.ensure(session, account)
+        page = await web.fetch(url, session=session)
+        if session and session.logged_in and accounts.shows_login(page):
+            await accounts.renew(session, account)
+            page = await web.fetch(url, session=session)
         if page.status >= 400 and page.status not in (401, 403, 404, 407, 410):
             raise web.FetchError(f"The site returned HTTP {page.status}")
         stop = time.monotonic() + max(0.0, deadline.current.get().remaining() - 3)
         document = await asyncio.to_thread(parse, page, stop)
-        page, document, note = await with_javascript(page, document)
+        page, document, note = await with_javascript(page, document, session)
         size = sum(len(piece.content.encode()) for piece in document.pieces)
         snapshot = Snapshot(time.monotonic(), size, page.status, document,
                             page_warnings(page, document, note))
-        if page.status < 400:
+        # A supplied cookie can work even where the login form did not.
+        refused = session is not None and not session.logged_in and not session.header(
+            httpx.URL(session.origin))
+        if refused and "login_required" not in {w.code for w in snapshot.warnings}:
+            snapshot = replace(snapshot, warnings=snapshot.warnings + (Warning(
+                code="login_required", detail="The supplied account could not log in; "
+                "this may be only the public view."),))
+        if page.status < 400 and not refused:
             snapshots.put(key, snapshot)
         return snapshot
 
@@ -251,10 +273,10 @@ def failure(code: str, message: str) -> ErrorReply:
     return ErrorReply(error=Error(code=code, message=message))
 
 
-async def guarded(url: str) -> Snapshot | ErrorReply:
+async def guarded(request: InspectRequest | OpenRequest) -> Snapshot | ErrorReply:
     """Blocked and TimeoutError pass through to the shared request boundary."""
     try:
-        return await load(url)
+        return await load(request.url, request.account)
     except web.FetchError as exc:
         return failure("internal", str(exc))
     except Unsupported:
@@ -262,14 +284,14 @@ async def guarded(url: str) -> Snapshot | ErrorReply:
 
 
 async def inspect(request: InspectRequest) -> InspectReply | ErrorReply:
-    snapshot = await guarded(request.url)
+    snapshot = await guarded(request)
     if isinstance(snapshot, ErrorReply):
         return snapshot
     return await asyncio.to_thread(build_outline, snapshot, request.query)
 
 
 async def open_slice(request: OpenRequest) -> OpenReply | ErrorReply:
-    snapshot = await guarded(request.url)
+    snapshot = await guarded(request)
     if isinstance(snapshot, ErrorReply):
         return snapshot
     piece = next((p for p in snapshot.document.pieces if p.slice_id == request.slice_id), None)

@@ -25,9 +25,10 @@
 ## Open
 
 - Account login: needs the confirmed benchmark origin.
-- Shared changes needing Srujan's agreement: `playwright` and `pypdf` in `requirements.txt`, and stub expectations in two tests (they fail on this branch until then). Without the packages, those features are skipped with a warning or an `unsupported` error.
 
 ## Setup
+
+`playwright` and `pypdf` are in `requirements.txt` (agreed with Srujan). Without them, those features are skipped with a warning or an `unsupported` error.
 
 `python -m playwright install chromium` once, or set `CHROMIUM_PATH` to an installed Chrome.
 

@@ -2,7 +2,7 @@
 import asyncio
 import socket
 from dataclasses import dataclass
-from ipaddress import ip_address, ip_network
+from ipaddress import IPv4Address, ip_address, ip_network
 
 import httpx
 
@@ -30,8 +30,14 @@ def parse_url(raw: str) -> httpx.URL:
     return url
 
 
+NAT64 = ip_network("64:ff9b::/96")
+
+
 def public(address: str) -> bool:
     ip = ip_address(address)
+    if ip.version == 6 and ip in NAT64 and "%" not in address:
+        # IPv6-only networks reach IPv4 sites this way. Judge the IPv4 address inside.
+        return public(str(IPv4Address(int(ip) & 0xFFFFFFFF)))
     if not ip.is_global or ip.is_multicast or ip.is_reserved or "%" in address:
         return False
     if ip.version == 6:

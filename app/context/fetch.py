@@ -1,4 +1,5 @@
 """Safe HTTP fetcher. Every hop is validated, then connected to by its validated IP address."""
+import asyncio
 import re
 import zlib
 from dataclasses import dataclass, field
@@ -6,10 +7,11 @@ from dataclasses import dataclass, field
 import httpx
 
 from app.core import deadline
-from app.core.security import Destination, validate_destination
+from app.core.security import Blocked, Destination, validate_destination
 
 MAX_BYTES = 8 * 1024 * 1024  # downloaded and decompressed
 MAX_HOPS = 5
+LOOKUP_TRIES = 3
 REDIRECTS = (301, 302, 303, 307, 308)
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; SaaramSearch/0.1)",
@@ -108,13 +110,29 @@ def decode(body: bytes, content_type: str) -> str:
     return body.decode("cp1252", "replace")
 
 
+async def check(raw: str, redirect_from: Destination | None = None) -> Destination:
+    """The shared policy check, retried when only the name lookup failed.
+
+    The policy reports both cases as Blocked. A failed lookup carries the OSError as its context;
+    a forbidden address never does, and is never retried.
+    """
+    for attempt in range(LOOKUP_TRIES):
+        try:
+            return await validate_destination(raw, redirect_from=redirect_from)
+        except Blocked as exc:
+            if not isinstance(exc.__context__, OSError):
+                raise
+        await asyncio.sleep(min(0.3 * (attempt + 1), deadline.current.get().remaining()))
+    raise FetchError("Could not look up the site's address")
+
+
 async def fetch_raw(raw: str, session=None, **options) -> Raw:
     """Raises Blocked (policy), FetchError (site) or TimeoutError. Only GET follows redirects.
 
     With a session (account.Session), its cookies go to its own origin only, and a form post
     may be answered by a redirect, which is then followed as a plain GET without the body.
     """
-    target = await validate_destination(raw)
+    target = await check(raw)
     async with new_client() as client:
         for _ in range(MAX_HOPS + 1):
             try:
@@ -131,7 +149,7 @@ async def fetch_raw(raw: str, session=None, **options) -> Raw:
                             if session is None or response.status_code not in (301, 302, 303):
                                 raise FetchError("Unexpected redirect")
                             options = {}
-                        target = await validate_destination(location, redirect_from=target)
+                        target = await check(location, redirect_from=target)
                         continue
                     body, truncated = await read_body(response)
                 finally:

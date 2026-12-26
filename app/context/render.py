@@ -48,10 +48,29 @@ CHART_VALUES = """() => {
         Array.from({ length: n }, (_, i) => [labels[i], ...datasets.map(d => d.data[i])]));
   } } catch {}
   try { for (const c of window.Highcharts?.charts ?? []) { if (!c) continue;
-    const s = c.series.filter(x => x.visible); const n = Math.max(0, ...s.map(x => x.data.length));
-    put(c.renderTo, c.title?.textStr, ['', ...s.map(x => x.name)],
-        Array.from({ length: n }, (_, i) => [s.map(x => x.data[i]).find(Boolean)?.category,
-                                             ...s.map(x => x.data[i]?.y)]));
+    // Match categories explicitly. A missing point must not shift later values.
+    const s = c.series.filter(x => x.visible);
+    const rows = [], byCategory = new Map();
+    s.forEach((series, column) => {
+      const occurrences = new Map();
+      for (const point of series.data.slice(0, 2000)) {
+        if (!point) continue;
+        const label = point.category ?? point.name;
+        const index = occurrences.get(label) ?? 0;
+        occurrences.set(label, index + 1);
+        const group = byCategory.get(label) ?? [];
+        let row = label == null ? null : group[index];
+        if (!row) {
+          if (rows.length >= 2000) continue;
+          row = [label, ...s.map(() => null)];
+          rows.push(row);
+          group.push(row);
+          byCategory.set(label, group);
+        }
+        row[column + 1] = point.y;
+      }
+    });
+    put(c.renderTo, c.title?.textStr, ['', ...s.map(x => x.name)], rows);
   } } catch {}
 }"""
 
@@ -127,13 +146,15 @@ async def settle(tab, gate: Gate, seconds: float) -> bool:
     """Wait for quiet, then scroll while that keeps adding content. True if more was coming."""
     clock = asyncio.get_running_loop().time
     stop = clock() + seconds
-    size, grew = -1, False
+    size = -1
     for _ in range(MAX_SCROLLS):
         await gate.quiet(stop)
-        now = await tab.evaluate("() => document.body.innerText.length")
-        grew = grew or 0 <= size < now
+        # Completion requires a quiet interval and a stable second measurement.
         if clock() >= stop:
-            return grew  # scrolling was still adding content when time ran out
+            return True
+        now = await tab.evaluate("() => document.body.innerText.length")
+        if clock() >= stop:
+            return True
         if now <= size:
             return False
         size = now
@@ -144,7 +165,7 @@ async def settle(tab, gate: Gate, seconds: float) -> bool:
 async def render(page: web.Page, session=None) -> tuple[str, str, bool]:
     """Return (HTML after scripts ran, final URL, whether more was still loading). Raises Unavailable; never Blocked."""
     try:
-        from playwright.async_api import async_playwright
+        from playwright.async_api import TimeoutError as BrowserTimeout, async_playwright
     except ImportError:
         raise Unavailable("It may need JavaScript, and no browser is installed.") from None
     budget = deadline.current.get()
@@ -152,6 +173,8 @@ async def render(page: web.Page, session=None) -> tuple[str, str, bool]:
         seconds = min(MAX_SECONDS, budget.remaining() - RESERVE_SECONDS)
         if seconds < 2:
             raise Unavailable("It may need JavaScript, and there was no time left to run it.")
+        source = None
+        stop = asyncio.get_running_loop().time() + seconds
         try:
             async with asyncio.timeout(seconds + 1), async_playwright() as driver:
                 browser = await driver.chromium.launch(
@@ -168,18 +191,26 @@ async def render(page: web.Page, session=None) -> tuple[str, str, bool]:
                     await context.route("**/*", gate.handle)
                     tab = await context.new_page()
                     context.on("page", lambda extra: asyncio.ensure_future(extra.close()))
-                    started = asyncio.get_running_loop().time()
-                    await tab.goto(page.url, wait_until="domcontentloaded", timeout=seconds * 700)
-                    spent = asyncio.get_running_loop().time() - started
-                    more = await settle(tab, gate, max(0.5, seconds - spent - 2))
-                    await tab.evaluate(CHART_VALUES)
+                    # Launch time counts too. Reserve time to read the DOM and
+                    # close Chromium even if navigation or page scripts stall.
+                    try:
+                        async with asyncio.timeout_at(stop - .5):
+                            await tab.goto(page.url, wait_until="domcontentloaded", timeout=seconds * 700)
+                            remaining = stop - asyncio.get_running_loop().time()
+                            more = await settle(tab, gate, min(seconds - 2, remaining - .75))
+                            await tab.evaluate(CHART_VALUES)
+                    except (TimeoutError, BrowserTimeout):
+                        more = True
                     source, address = await tab.content(), tab.url
                 finally:
                     await browser.close()
         except asyncio.CancelledError:
             raise
         except Exception:
-            raise Unavailable("It may need JavaScript, and running it failed.") from None
+            if source is None:
+                raise Unavailable("It may need JavaScript, and running it failed.") from None
+            # A cleanup failure must not erase an already captured DOM.
+            more = True
     if len(source.encode("utf-8", "ignore")) > web.MAX_BYTES:
         raise Unavailable("It grew past the size limit when its scripts ran.")
     return source, address, more

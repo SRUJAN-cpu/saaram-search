@@ -56,6 +56,8 @@ class Document:
     script_count: int = 0
     next_page: str | None = None
     truncated: bool = False
+    published: str | None = None
+    modified: str | None = None
 
 
 def squeeze(text: str) -> str:
@@ -137,33 +139,27 @@ class Walker:
         elif tag == "table" and is_data_table(node):
             self.flush()
             caption = node.find("caption")
-            title = one_line(" ".join(caption.itertext())) if caption is not None else ""
-            rows = table_rows(node)
+            title = accessible_text(caption) if caption is not None else ""
+            rows, headers, notes = table_rows(node)
             kind = "chart" if node.get(CHART_MARK) is not None else "table"
             if len(rows) == 1 and kind == "table" and not title:
                 # One row is a heading or a line of text set as a table.
                 self.blocks.append(("text", " ".join(dict.fromkeys(filter(None, rows[0])))))
             elif rows:
-                self.blocks.append((kind, title, rows, bool(node.xpath(".//th"))))
-        elif tag == "canvas":
-            label = one_line(node.get("aria-label") or "")
-            text = squeeze("\n".join(filter(None, [label, *node.itertext()])))
-            if text:
+                self.blocks.append((kind, title, rows, headers, notes))
+        elif tag in ("canvas", "svg", "img") or node.get("role") in ("img", "graphics-document"):
+            labels = chart_labels(node)
+            if not labels:
+                return
+            text = "\n".join(labels)
+            if (tag == "canvas" or CHART_HINT.search(text) or node.get("role") == "graphics-document"
+                    or (tag == "svg" and len(labels) > 2)
+                    or (node.get("role") == "img" and len(labels) > 1)
+                    or node.xpath(".//*[@aria-valuenow or @aria-valuetext]")):
                 self.flush()
-                self.blocks.append(("chart", label or one_line(text), text))
-        elif tag == "svg":
-            labels = [one_line(t) for t in node.xpath(".//text()[not(ancestor::*[local-name()='style' "
-                                                      "or local-name()='script'])]") if t.strip()]
-            if len(labels) > 2:  # icons carry at most a title
-                self.flush()
-                self.blocks.append(("chart", labels[0], "\n".join(labels)))
-        elif tag == "img":
-            alt = one_line(node.get("alt") or "")
-            if CHART_HINT.search(alt):
-                self.flush()
-                self.blocks.append(("chart", alt, alt))
-            elif alt:
-                self.inline.append(f" [Image: {alt}] ")
+                self.blocks.append(("chart", labels[0], text))
+            elif tag != "svg":
+                self.inline.append(f" [Image: {text}] ")
         elif tag in BLOCK or tag == "table":
             self.flush()
             if tag == "li":
@@ -174,6 +170,54 @@ class Walker:
             self.flush()
         else:
             self.children(node)
+
+
+def accessible_text(node) -> str:
+    """Read visible descendants without script text, CSS or geometry attributes."""
+    if node.tag in DROP or node.tag in ("style", "defs") or is_hidden(node) or node.get("aria-hidden") == "true":
+        return ""
+    pieces = [node.text or ""]
+    for child in node:
+        pieces.extend((accessible_text(child), child.tail or ""))
+    return one_line(" ".join(pieces))
+
+
+def referenced(node, attribute):
+    ids = (node.get(attribute) or "").split()[:16]
+    return [text for key in ids for target in node.xpath("id($key)", key=key)
+            if (text := accessible_text(target))]
+
+
+def chart_labels(node) -> list[str]:
+    """Explicit source strings only. Keep point names with their accessible values."""
+    labels = []
+
+    def visit(item):
+        if (item.tag in DROP or item.tag in ("style", "defs") or is_hidden(item)
+                or item.get("aria-hidden") == "true"):
+            return
+        names = referenced(item, "aria-labelledby")
+        label = item.get("aria-label") or item.get("alt")
+        if label:
+            names.append(label)
+        value = item.get("aria-valuetext") or item.get("aria-valuenow")
+        if value:
+            names.append(value)
+        if names:
+            labels.append(one_line(" ".join(names)))
+        labels.extend(referenced(item, "aria-describedby"))
+        if item.tag in ("text", "title", "desc"):
+            labels.append(accessible_text(item))
+            return
+        if item.text and item.text.strip():
+            labels.append(one_line(item.text))
+        for child in item:
+            visit(child)
+            if child.tail and child.tail.strip():
+                labels.append(one_line(child.tail))
+
+    visit(node)
+    return [label for label in labels if label]
 
 
 def is_data_table(node) -> bool:
@@ -195,13 +239,35 @@ def cell_text(cell) -> str:
     return one_line(" ".join(block[-1] for block in walker.blocks if isinstance(block[-1], str)))
 
 
-def table_rows(node) -> list[list[str]]:
+def table_rows(node) -> tuple[list[list[str]], int, list[str]]:
     """Rows with merged cells repeated, so every value keeps its row and column labels.
 
     Columns that exist only for layout (empty, a lone $ or a closing bracket) are folded away.
     """
     rows, carry = [], {}
+    headers = 0
+    notes = referenced(node, "aria-describedby")
+    # Explicit footnote links refer to elements in this document only.
+    targets = node.xpath(".//sup/a[starts-with(@href, '#')]/@href | "
+                         ".//a[@role='doc-noteref' and starts-with(@href, '#')]/@href")
+    for ref in list(dict.fromkeys(targets))[:16]:
+        for target in node.xpath("id($key)", key=ref[1:]):
+            if node not in target.iterancestors():
+                notes.append(accessible_text(target))
+    previous = None
     for tr in node.iter("tr"):
+        group = tr.getparent()
+        if group is not previous:
+            carry = {}
+            previous = group
+        if is_hidden(tr) or is_hidden(group):
+            continue
+        cells = tr.xpath("./td|./th")
+        if group.tag == "tfoot" and len(cells) == 1:
+            notes.append(cell_text(cells[0]))
+            continue
+        head = group.tag == "thead" or all(
+            cell.tag == "th" and cell.get("scope") not in ("row", "rowgroup") for cell in cells)
         row, column = [], 0
 
         def fill():
@@ -214,9 +280,11 @@ def table_rows(node) -> list[list[str]]:
                 column += 1
 
         following = {}
-        for cell in tr.xpath("./td|./th"):
+        for cell in cells:
             fill()
             text, down = cell_text(cell), span(cell, "rowspan")
+            if cell.get("rowspan") == "0":
+                down = MAX_SPAN  # through this row group, within the existing span limit
             for copy in range(span(cell, "colspan")):
                 row.append(SPANNED + text if copy else text)
                 if down > 1:
@@ -227,8 +295,10 @@ def table_rows(node) -> list[list[str]]:
         fill()
         carry = following
         if any(cell.strip(SPANNED) for cell in row):
+            if head and headers == len(rows):
+                headers += 1
             rows.append(row)
-    return fold_columns(rows)
+    return fold_columns(rows), headers, list(dict.fromkeys(filter(None, notes)))
 
 
 def fold_columns(rows: list[list[str]]) -> list[list[str]]:
@@ -297,14 +367,15 @@ def format_row(row) -> str:
     return "| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |"
 
 
-def split_table(rows, has_header) -> list[str]:
+def split_table(rows, headers) -> list[str]:
     """Markdown tables. A long table repeats its header in each part."""
     width = max(map(len, rows))
     rows = [row + [""] * (width - len(row)) for row in rows]
     head = []
-    if has_header:
-        head = [format_row(rows[0]), "|" + " --- |" * width]
-        rows = rows[1:]
+    if headers:
+        head = [format_row(row) for row in rows[:headers]]
+        head.append("|" + " --- |" * width)
+        rows = rows[headers:]
     base = sum(count_tokens(line + "\n") for line in head)
     parts, current, used = [], [], base
     for row in rows:
@@ -319,6 +390,10 @@ def split_table(rows, has_header) -> list[str]:
         parts.append("\n".join(head + current))
     # A single enormous row still must not exceed the reply limit.
     return [out for part in parts for out in split_text(part, MAX_TABLE_TOKENS * 4)]
+
+
+UNIT_LINE = re.compile(r"^(?:\(?in\s+|\(?units?\s*[:(]|\(?values? in\s+)|"
+                       r"\b(?:thousands|millions|billions|percent|per capita)\b", re.I)
 
 
 def caption_of(pending: list[str]) -> list[str]:
@@ -367,8 +442,17 @@ def build_pieces(blocks, page_title: str) -> tuple[Piece, ...]:
         elif block[0] == "text":
             pending.append(block[1])
         elif isinstance(block[2], list):
-            above = caption_of(pending) if block[0] == "table" and not block[1] else []
+            above = caption_of(pending) if block[0] == "table" else []
+            # Caption units must survive /open even on later table parts.
+            if block[0] == "table" and block[1] and count_tokens(block[1]) <= 80:
+                above = [block[1], *(line for line in above if line != block[1] and UNIT_LINE.search(line))]
             named = [line for line in above if line not in heading()]
+            # Keep oversized note sets once rather than multiplying them
+            # across every table part. They remain searchable as sections.
+            notes = block[4]
+            if sum(count_tokens(note) for note in notes) <= 100:
+                above.extend(notes)
+                notes = []
             close_section()
             title = f"{block[0].title()}: {heading()}"
             if named:
@@ -376,6 +460,8 @@ def build_pieces(blocks, page_title: str) -> tuple[Piece, ...]:
             parts(block[0], block[1] or title,
                   ["\n".join(["\n".join(above), "", part]) if above else part
                    for part in split_table(block[2], block[3])])
+            if notes:
+                parts("section", (block[1] or title) + " > Notes", split_text("\n".join(notes), MAX_TOKENS))
         else:
             close_section()
             parts("chart", block[1], split_text(block[2], MAX_TOKENS))
@@ -429,7 +515,7 @@ def written_day(value: str) -> str | None:
         return None
 
 
-def page_date(root, text: str = "") -> str | None:
+def page_dates(root, text: str = "") -> tuple[str | None, str | None]:
     """Date the page states about itself: modified first, then published. Never guessed."""
     declared = {"modified": [], "published": []}
     for meta in root.iter("meta"):
@@ -459,11 +545,10 @@ def page_date(root, text: str = "") -> str | None:
     for match in LABELLED_DATE.finditer(text):
         kind = "published" if match[1].lower() in ("published", "posted") else "modified"
         declared[kind].append(written_day(match[2]))
-    for values in (declared["modified"], declared["published"]):
-        for value in values:
-            if day := as_day(value):
-                return day
-    return None
+    def first(kind):
+        return next((day for value in declared[kind] if (day := as_day(value))), None)
+
+    return first("published"), first("modified")
 
 
 def clean(text: str) -> str:
@@ -505,10 +590,12 @@ def parse_html(text: str, base: str = "") -> Document:
         walker.flush()
         break
     visible = "\n".join(block[-1] for block in walker.blocks if isinstance(block[-1], str))
-    return Document(build_pieces(walker.blocks, title), page_date(root, visible),
+    published, modified = page_dates(root, visible)
+    return Document(build_pieces(walker.blocks, title), modified or published,
                     "\n".join(filter(None, walker.hidden)),
                     bool(root.xpath("//input[translate(@type,'PASWORD','pasword')='password']")),
-                    len(root.xpath("//script")), next_page(root, base))
+                    len(root.xpath("//script")), next_page(root, base),
+                    published=published, modified=modified)
 
 
 def parse_text(text: str, markdown: bool = False) -> Document:

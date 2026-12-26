@@ -32,23 +32,33 @@ The [organizer guide](https://hack.produck.dev/flame/benchmark/#contract) identi
 
 Set SAARAM_RANKING_JSON in the server environment or local .env to override the defaults. This example uses default weights and a sample host override.
 
-    SAARAM_RANKING_JSON='{"authority_weight":0.2,"freshness_weight":0.1,"role_title_weight":0.12,"role_snippet_weight":0.08,"recent_days":90,"authority_by_host":{"docs.example.org":0.8}}'
+    SAARAM_RANKING_JSON='{"authority_weight":0.2,"freshness_weight":0.1,"role_title_weight":0.12,"role_snippet_weight":0.08,"role_passage_weight":0.24,"recent_days":90,"authority_by_host":{"docs.example.org":0.8}}'
 
 The override map is empty by default. Use lowercase exact hostnames. Weights and ratings must be in [0, 1]. A zero weight disables that adjustment. Invalid settings fail validation before provider calls.
 
 1. Preserve provider relevance, using reciprocal provider position for missing scores. Add authority_weight × (trust − 0.5) and freshness_weight × age signal. Ties retain provider order.
-2. Trust is a source heuristic. Exact host overrides take precedence. The default .gov and .edu rating is 0.65, with 0.5 for other hosts. A domain rating cannot verify individual documents. Explanations give the rating basis, provider evidence and date status. Query-term overlap is descriptive only.
+2. Trust is a source heuristic. Every host starts at 0.5 unless an exact host rating is configured. Visible document evidence can adjust this prior. Query terms, role, provider score and freshness do not affect trust.
 3. Use only complete provider-reported dates. Tavily estimates publication or update time. Invalid or missing dates stay null. Never infer dates from URLs, titles, snippets or retrieval time.
 4. Treat max_age_days as a soft preference. Use recent_days for explicit recent-language queries without a window. Compare with UTC today. Within the window counts +1, outside counts −1. Unknown and future dates count zero. Ordinary queries without a window and explicit historical requests get no adjustment. Historical detection uses past years and English cues such as archived, version and as of. These cues take precedence over an age window.
 5. Compare URLs without tracking parameters, ordinary fragments or default ports. Preserve other query parameters, hash routes and path case. Collapse matching normalized titles and snippets of at least 80 characters when dates match. Keep the strongest original result. Use the host for missing titles and cap displayed titles at 512 characters. Return up to ten results within 64 KiB of serialized UTF-8 JSON, skipping oversized entries without rewriting URLs.
 
 ## Role-aware retrieval
 
-For each nonblank role, append a space and the whitespace-normalized role to the original query for one provider call. This sends role text to the selected provider, including Tavily for public requests. Preserve the original request and opaque search_url. Null and whitespace-only roles use the exact original query.
+The query stays intact in FindRequest. Discovery derives one primary query. Known roles map to up to two information needs, with at most four added hint words. Role descriptions can also activate a need by describing two distinct aspects of a decision. Unknown roles retain the literal fallback. Null and blank roles do not enrich the query. Existing public secondary sources and the ten-page verification ceiling are unchanged. Seeded discovery remains isolated.
 
-For local ranking, normalize Unicode and case, then count distinct whole role terms found independently in the title and snippet. Repetitions add no extra weight. Add role_title_weight times title coverage and role_snippet_weight times snippet coverage, with defaults 0.12 and 0.08. A full match in both adds 0.20. Zero weights disable local bonuses while keeping discovery enrichment. When every provider score is missing and role bonuses differ, use 0.05 divided by position in place of the usual reciprocal position so role evidence can change the order. Otherwise preserve the baseline position rule.
+The local rules cover costs, integration constraints, access controls, privacy, contract obligations, purchasing, reliability and troubleshooting. Each need has independent groups of cues. Two groups saturate the score. Repeating a single cue cannot do that. Known-role scoring uses the substance of the decision instead of requiring a job title. This is a small rule-based vocabulary and can miss unfamiliar roles, paraphrases and other languages.
 
-The explanation reports coverage for positive bonuses. Role matches do not alter trust, original query matches or the freshness window. This lexical approach cannot infer synonyms or occupations from related concepts alone.
+SAARAM_RANKING_JSON accepts role_title_weight (0.12), role_snippet_weight (0.08) and role_passage_weight (0.24). Setting all three to zero disables those bonuses. Page checks use the subject separately from discovery hints. They consider the best excerpt and up to eight short section samples already in memory, rewarding the strongest individual section only on a subject match. Trust stays separate. No additional paid requests or remote models.
+
+## Offline retrieval improvements
+
+Multi-part questions reserve space for missing query terms before the ten-page cutoff and again using read passages before returning at most three results. Verification carries forward role evidence, uses declared page dates when available, and keeps historical requests exempt from age penalties. Short pages can qualify when they contain direct evidence. Unread pages are labelled as listings.
+
+The supplied score showed 0/4 on roles. No individual run traces were available. These are offline reproductions, not a measured benchmark improvement. Six of ten indirect-role cases initially failed and all ten now pass. All 134 retrieval tests and 267 repository tests passed on the revised code. No practice, final or live searches were run.
+
+A local microbenchmark used 20 invented listings and ten synthetic eight-section pages. Across 50 timed samples after warmup, median ranking plus role scoring was 1.66 ms without a role and 15.44 ms for a finance role. This excludes network, parsing and general page verification.
+
+To review an existing practice attempt, open the private result link locally in the original terminal. Record only redacted task IDs, grade reasons and token counts. Never share the address bar, run key, raw prompts or account data.
 
 ## Verification
 
@@ -65,7 +75,33 @@ Shared startup tests previously showed intermittent httpx.ConnectTimeout. Coordi
 ## After practice run 4 (17 of 55)
 
 - An "as of" day only means "newest version up to that day" when the query is about releases or versions.
-- Official means the project's own host (`ruby-lang`, `djangoproject`), not any host that starts with a query word.
+- The earlier host heuristic looked for the project's own host (`ruby-lang`, `djangoproject`), not any host that starts with a query word.
 - Drafts, numbered mirrors, other languages, documentation of other versions and reports of another year rank lower.
 - `citations.py` adds the page where a well-known project lists its own releases. It holds addresses only, no answers.
 - Wikipedia is also searched for the name in the query, and titles that share no word with it are dropped.
+
+## Integrated evidence review
+
+The supplied 22/55 breakdown showed 0/9 for multi-page questions, 3/9 for citations and 9/15 for page size. No individual failure traces were available. Seven fictional regressions reproduced plausible causes. All seven failed before their respective fixes and passed afterward.
+
+- Verification now separates repeated section headings from body evidence when checking citations and choosing complementary pages. Full excerpts remain available for deduplication.
+- Targeted inspection favors substantive matches and avoids merging unrelated sections above 80 estimated tokens. Two queries can reopen distinct excerpts from one snapshot. Matching table rows retain headers and exact values even when one row exceeds the soft excerpt target.
+- The full offline suite passed 274 tests in 37.71 seconds including account, browser and injection tests. No live searches, practice attempts or final attempts were made. Official score impact remains unknown.
+
+## Temporal and version selection
+
+The source ranker and section selector use explicit calendar dates and version labels. An exact as-of day takes precedence. Current questions use the UTC date. Historical questions without a complete date avoid guessing a day. The public document date remains the declared modification date, falling back to publication when available. Effective and amendment dates are separate signals.
+
+Dated suspensions use an inclusive start and exclusive "until" end. "Through" includes the end day. An undated current status cannot establish a historical transition. The parser uses English labels and evaluates one version at a time. Multiple overlapping timelines within a single passage can be ambiguous.
+
+Fourteen offline temporal cases passed. The full suite passed 291 tests in 40.50 seconds. No practice, final or live search was run.
+
+## Source authority and copies
+
+For pages already read, assess up to 20,000 characters of visible prose. A named issuer on a notice, host and documentation heading agreement with technical details, measurement methods with figures, or a publication identifier with methods and results can raise trust. Dense repetition, commercial disclosures and unsupported promotional claims can lower it. These are heuristics. They cannot authenticate the issuer or verify research findings.
+
+Verified ranking adds six times authority_weight times the change from the host prior. This gives the default 0.2 weight a 0.36 ranking adjustment for a 0.30 trust change. A zero weight disables that adjustment. The response explains evidence and reports term overlap separately. No additional search or page requests are needed.
+
+For complete prose articles within the scan limit, collapse near copies sharing at least 80 percent of the larger set of five-word sequences when numeric values and negation counts agree. Retain the highest-ranked copy. Exact address and passage checks still apply.
+
+13 authority regression cases and 304 tests overall passed offline in the final suite (38.11 seconds). No live searches or official benchmark attempts were made.

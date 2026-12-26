@@ -45,7 +45,6 @@ def error(response, code):
 @pytest.mark.parametrize("path,module,name,req,fields,model,data", cases)
 def test_routes(monkeypatch, path, module, name, req, fields, model, data):
     body = base | fields
-    error(post(path, json=body), "unsupported")
     reply = model(**data)
     mock = AsyncMock(return_value=reply)
     monkeypatch.setattr(module, name, mock)

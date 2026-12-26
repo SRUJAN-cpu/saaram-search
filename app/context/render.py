@@ -1,0 +1,175 @@
+"""Run a page's scripts in a browser that has no network of its own.
+
+Every request the page makes is intercepted and answered by the checked, IP-pinned fetcher.
+Anything not intercepted meets a dead proxy, so a gap fails closed. Accounts are never used.
+"""
+import asyncio
+import os
+
+from app.context import fetch as web
+from app.core import deadline
+from app.core.security import Blocked, parse_url
+
+MAX_REQUESTS = 120
+MAX_TOTAL_BYTES = 24 * 1024 * 1024
+MAX_SECONDS = 10.0
+RESERVE_SECONDS = 3.0  # left for parsing and the reply
+SKIP = {"image", "media", "font", "websocket", "eventsource", "manifest", "ping", "texttrack"}
+PASS_ON = ("accept", "content-type", "x-requested-with", "origin", "referer")
+DROP_HEADERS = {"content-encoding", "content-length", "transfer-encoding", "set-cookie",
+                "connection", "keep-alive"}
+ARGS = ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-background-networking"]
+NO_SIDE_CHANNELS = "for (const n of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport'])" \
+                   " { try { delete window[n] } catch {} }"
+# Chart.js and Highcharts keep the exact plotted values; write them next to the drawing as a table.
+CHART_VALUES = """() => {
+  const put = (host, title, head, rows) => {
+    if (!host || !rows.length) return;
+    const table = document.createElement('table');
+    table.setAttribute('data-saaram-chart', '');
+    const line = (cells, tag) => { const tr = document.createElement('tr');
+      for (const c of cells) { const e = document.createElement(tag);
+        e.textContent = c == null ? '' : typeof c === 'object' ? JSON.stringify(c) : String(c);
+        tr.append(e); } table.append(tr); };
+    const caption = document.createElement('caption'); caption.textContent = title || 'Chart';
+    table.append(caption); line(head, 'th');
+    for (const r of rows.slice(0, 2000)) line(r, 'td');
+    host.after(table);
+  };
+  try { for (const c of Object.values(window.Chart?.instances ?? {})) {
+    const { labels = [], datasets = [] } = c.data; const t = c.options?.plugins?.title?.text;
+    const n = Math.max(labels.length, ...datasets.map(d => d.data.length));
+    put(c.canvas, [t].flat().join(' ') || c.canvas.getAttribute('aria-label'),
+        ['', ...datasets.map(d => d.label ?? 'Value')],
+        Array.from({ length: n }, (_, i) => [labels[i], ...datasets.map(d => d.data[i])]));
+  } } catch {}
+  try { for (const c of window.Highcharts?.charts ?? []) { if (!c) continue;
+    const s = c.series.filter(x => x.visible); const n = Math.max(0, ...s.map(x => x.data.length));
+    put(c.renderTo, c.title?.textStr, ['', ...s.map(x => x.name)],
+        Array.from({ length: n }, (_, i) => [s.map(x => x.data[i]).find(Boolean)?.category,
+                                             ...s.map(x => x.data[i]?.y)]));
+  } } catch {}
+}"""
+
+slots = asyncio.Semaphore(2)
+
+
+class Unavailable(Exception):
+    """Scripts were not run. The message is a constant and safe to return."""
+
+
+class Gate:
+    """Answers the browser's requests; the page itself comes from the copy already fetched."""
+
+    def __init__(self, page: web.Page, budget: deadline.Deadline):
+        self.page, self.budget = page, budget
+        self.requests = self.bytes = 0
+        self.origin = self.origin_of(page.url)
+
+    @staticmethod
+    def origin_of(url: str):
+        parsed = parse_url(url)
+        return parsed.scheme, parsed.netloc
+
+    async def handle(self, route):
+        try:
+            await self.answer(route)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # Blocked, FetchError, TimeoutError, or the browser is closing
+            try:
+                await route.abort()
+            except Exception:
+                pass
+
+    async def answer(self, route):
+        deadline.current.set(self.budget)
+        request = route.request
+        document = request.resource_type == "document"
+        if document and request.frame.parent_frame is not None or request.resource_type in SKIP:
+            return await route.abort()
+        if document and request.url == self.page.url and request.method == "GET":
+            return await route.fulfill(status=200, content_type="text/html; charset=utf-8",
+                                       body=self.page.text)
+        self.requests += 1
+        if self.requests > MAX_REQUESTS or self.bytes > MAX_TOTAL_BYTES:
+            raise Blocked
+        # Reads may go anywhere public. Other methods stay on the page's own site.
+        own_site = self.origin_of(request.url) == self.origin
+        if request.method != "GET" and not (request.method == "POST" and own_site):
+            raise Blocked
+        headers = {k: v for k, v in request.headers.items() if k in PASS_ON}
+        got = await web.fetch_raw(request.url, method=request.method, headers=headers,
+                                  content=request.post_data_buffer)
+        self.bytes += len(got.body)
+        await route.fulfill(status=got.status, body=got.body, headers={
+            k: v for k, v in got.headers.items() if k not in DROP_HEADERS})
+
+
+async def settle(tab, seconds: float):
+    """Wait for quiet, then scroll while that keeps adding content."""
+    from playwright.async_api import TimeoutError as Slow
+
+    stop = asyncio.get_running_loop().time() + seconds
+
+    def left():
+        return max(1.0, (stop - asyncio.get_running_loop().time()) * 1000)
+
+    try:
+        await tab.wait_for_load_state("networkidle", timeout=left())
+        size = 0
+        for _ in range(4):
+            now = await tab.evaluate(
+                "() => { window.scrollTo(0, document.body.scrollHeight);"
+                " return document.body.innerText.length }")
+            if now <= size or left() < 700:
+                break
+            size = now
+            await tab.wait_for_timeout(300)
+            await tab.wait_for_load_state("networkidle", timeout=left())
+    except Slow:
+        pass  # use what has loaded
+
+
+async def render(page: web.Page) -> tuple[str, str]:
+    """Return (HTML after scripts ran, final URL). Raises Unavailable; never Blocked."""
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        raise Unavailable("It may need JavaScript, and no browser is installed.") from None
+    budget = deadline.current.get()
+    async with slots:
+        seconds = min(MAX_SECONDS, budget.remaining() - RESERVE_SECONDS)
+        if seconds < 2:
+            raise Unavailable("It may need JavaScript, and there was no time left to run it.")
+        try:
+            async with asyncio.timeout(seconds + 1), async_playwright() as driver:
+                browser = await driver.chromium.launch(
+                    executable_path=os.getenv("CHROMIUM_PATH") or None, args=ARGS,
+                    chromium_sandbox=True,
+                    proxy={"server": "http://127.0.0.1:9", "bypass": "<-loopback>"})
+                try:
+                    context = await browser.new_context(
+                        service_workers="block", accept_downloads=False,
+                        user_agent=web.HEADERS["User-Agent"])
+                    await context.add_init_script(NO_SIDE_CHANNELS)
+                    await context.route_web_socket("**/*", lambda socket: socket.close())
+                    await context.route("**/*", Gate(page, budget).handle)
+                    tab = await context.new_page()
+                    context.on("page", lambda extra: asyncio.ensure_future(extra.close()))
+                    started = asyncio.get_running_loop().time()
+                    await tab.goto(page.url, wait_until="domcontentloaded", timeout=seconds * 700)
+                    spent = asyncio.get_running_loop().time() - started
+                    await settle(tab, max(0.5, seconds - spent - 2))
+                    await tab.evaluate(CHART_VALUES)
+                    source, address = await tab.content(), tab.url
+                finally:
+                    await browser.close()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise Unavailable("It may need JavaScript, and running it failed.") from None
+    if len(source.encode("utf-8", "ignore")) > web.MAX_BYTES:
+        raise Unavailable("It grew past the size limit when its scripts ran.")
+    return source, address

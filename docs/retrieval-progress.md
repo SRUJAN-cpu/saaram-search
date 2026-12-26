@@ -4,13 +4,23 @@
 
 Set TAVILY_API_KEY in the server environment or the ignored root .env file. The adapter reads it at request time. Run tests with that variable unset in the test process so the shared route tests never spend public search credits. The Tavily tests supply a dummy key and mock DNS and HTTPX.
 
-Discovery uses Tavily only when source is absent. Any supplied source, including an empty search_url, selects the benchmark slot. That slot remains unsupported pending the official query semantics. Neither provider receives account credentials. No provider fallback or secondary search.
+Discovery uses Tavily only when source is absent. Any supplied source, including an empty search_url, selects the benchmark slot. The seeded provider uses a request-scoped account binding and the context module's site-specific session rules. Tavily never receives that account. No provider fallback or secondary search.
 
 [Tavily Search](https://docs.tavily.com/documentation/api-reference/endpoint/search) receives the discovery query, basic depth, max_results 20, include_raw_content false, include_answer false and include_published_date true. HTTPX pins a validated address with the original Host and TLS hostname. Redirects and environment proxies are disabled. The timeout is the smaller of ten seconds and the remaining request budget. Allow at most 1 MiB of identity-encoded response data. No retries.
 
 Discovery keeps the provider order and original SearchCandidate.relevance_score. Skip malformed entries and fail if a nonempty response has no usable entries. A successful empty search yields empty results. Nonempty candidates pass through the baseline ranker.
 
 Missing key or unavailable provider returns unsupported. Destination denials, redirects and authentication denials return blocked. Timeouts, rate limits, other service failures and malformed responses return internal without upstream details.
+
+## Seeded discovery (offline verification only)
+
+The [organizer guide](https://hack.produck.dev/flame/benchmark/#contract) identifies the test sites and supplied search URL. It does not specify a parameter name, submission method or response schema. The cases below describe supported fixtures. Actual site compatibility is pending an authorized URL.
+
+- Read the supplied HTTPS test-site URL directly. Never append a guessed parameter, probe paths, or fall back to public search. Use context DNS checks, address pinning, body limits and session handling. Search targets, redirects and candidates stay on the supplied origin.
+- HTML submission requires an explicit GET or POST method, a search control or search form, and one identifiable named input. Keep hidden fields. POST uses URL-encoded forms. A direct HTML listing can supply links without another submission.
+- A limited [OpenAPI 3](https://spec.openapis.org/oas/v3.1.0.html#operation-object) description at the supplied URL can declare a single search operation (operationId search), a literal path and either one string query parameter for GET or one string property in a JSON object for POST. No server overrides, references or undocumented action fields. No specification URL is guessed.
+- JSON listing fixtures contain an array or a results array of URL records with optional title and snippet. Search term coverage supplies local relevance. Unknown JSON shapes fail without probing. JavaScript-only interfaces and undeclared form methods cannot be submitted automatically.
+- For authorized validation, compare the actual interface with these cases, check the returned document URL through inspect and open, and record only redacted observations. No live benchmark call has been made.
 
 ## Baseline ranking
 
@@ -35,6 +45,8 @@ For local ranking, normalize Unicode and case, then count distinct whole role te
 The explanation reports coverage for positive bonuses. Role matches do not alter trust, original query matches or the freshness window. This lexical approach cannot infer synonyms or occupations from related concepts alone.
 
 ## Verification
+
+Seeded discovery passed 20 offline cases including the full find, inspect and open chain, explicit GET and POST, session isolation, malformed interfaces and off-site destinations. All 92 retrieval tests passed.
 
 Offline role tests use identical candidate pools for each pair of roles across orchard irrigation, museum lighting and software releases. Tests also cover exact null-role output, provider isolation, Unicode, missing provider scores and weight overrides. All 72 retrieval tests and 124 total tests passed. No live search was made.
 

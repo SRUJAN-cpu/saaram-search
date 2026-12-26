@@ -128,7 +128,8 @@ def rank(
             relevance = position_weight / position
             evidence = f"Provider position {position}"
         else:
-            evidence = f"Provider relevance {relevance:.3f}"
+            label = "Search term coverage" if request.source else "Provider relevance"
+            evidence = f"{label} {relevance:.3f}"
         score = (relevance + config.authority_weight * (trust - 0.5)
                  + config.freshness_weight * freshness + bonus)
         metadata = f"{item.title or ''} {item.snippet or ''}".casefold()

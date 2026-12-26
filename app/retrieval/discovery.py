@@ -44,7 +44,7 @@ class Discovery:
         if provider is None:
             return unsupported()
 
-        # Keep account data out of both providers until site authentication is defined.
+        # The public interface never receives credentials. Site sessions are request-local.
         return await provider.search(
             discovery_query(request), search_url=source.search_url if source is not None else None
         )

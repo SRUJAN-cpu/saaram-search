@@ -17,6 +17,9 @@ MAX_TABLE_TOKENS = 1500
 CHART_MARK = "data-saaram-chart"  # set by render.py on tables of recovered chart values
 MAX_SPAN = 50           # colspan/rowspan expansion guard
 TITLE_CHARS = 160
+SPANNED = "\0"  # marks the second and later copies of a merged cell while a table is read
+OPENING = {"$", "€", "£", "¥", "₹", "(", "$(", "($"}
+CLOSING = {")", "%", ")%", "%)"}
 
 HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 DROP = {"script", "style", "noscript", "template", "nav", "iframe", "object", "button", "select",
@@ -68,6 +71,24 @@ def is_hidden(node) -> bool:
     return node.get("hidden") is not None or bool(HIDDEN_STYLE.search(node.get("style") or ""))
 
 
+MENU = re.compile(r"(?:^|[\s_-])(?:navbox|navbar|breadcrumbs?|mw-editsection|mw-portlet(?:-lang)?|"
+                  r"interlanguage-link|skip-link|cookie-(?:banner|consent|notice))(?:$|[\s_-])", re.I)
+
+
+def is_menu(node) -> bool:
+    """Links around the content, by their stated role or a widely used class name."""
+    if node.get("role") in ("navigation", "banner", "contentinfo", "search", "menu", "menubar"):
+        return not node.xpath(".//h1|.//main|.//article")
+    return bool(MENU.search(node.get("class") or "")) and not node.xpath(".//h1|.//main|.//article")
+
+
+def is_chrome(node) -> bool:
+    """A site-wide banner or footer, not the heading or notes of an article."""
+    if any(parent.tag in ("main", "article", "section") for parent in node.iterancestors()):
+        return False
+    return not node.xpath(".//h1|.//main|.//article")
+
+
 class Walker:
     """Flatten the tree, in document order, to (type, ...) blocks."""
 
@@ -94,7 +115,10 @@ class Walker:
 
     def visit(self, node):
         tag = node.tag
-        if not isinstance(tag, str) or tag in DROP:
+        if not isinstance(tag, str):
+            return
+        if tag in DROP or tag in ("header", "footer") and is_chrome(node) or is_menu(node):
+            self.inline.append(" ")  # never join the words on both sides
             return
         if is_hidden(node):
             self.hidden.append(one_line(" ".join(node.itertext())))
@@ -116,7 +140,10 @@ class Walker:
             title = one_line(" ".join(caption.itertext())) if caption is not None else ""
             rows = table_rows(node)
             kind = "chart" if node.get(CHART_MARK) is not None else "table"
-            if rows:
+            if len(rows) == 1 and kind == "table" and not title:
+                # One row is a heading or a line of text set as a table.
+                self.blocks.append(("text", " ".join(dict.fromkeys(filter(None, rows[0])))))
+            elif rows:
                 self.blocks.append((kind, title, rows, bool(node.xpath(".//th"))))
         elif tag == "canvas":
             label = one_line(node.get("aria-label") or "")
@@ -125,7 +152,8 @@ class Walker:
                 self.flush()
                 self.blocks.append(("chart", label or one_line(text), text))
         elif tag == "svg":
-            labels = [one_line(t) for t in node.itertext() if t.strip()]
+            labels = [one_line(t) for t in node.xpath(".//text()[not(ancestor::*[local-name()='style' "
+                                                      "or local-name()='script'])]") if t.strip()]
             if len(labels) > 2:  # icons carry at most a title
                 self.flush()
                 self.blocks.append(("chart", labels[0], "\n".join(labels)))
@@ -168,7 +196,10 @@ def cell_text(cell) -> str:
 
 
 def table_rows(node) -> list[list[str]]:
-    """Rows with merged cells repeated, so every value keeps its row and column labels."""
+    """Rows with merged cells repeated, so every value keeps its row and column labels.
+
+    Columns that exist only for layout (empty, a lone $ or a closing bracket) are folded away.
+    """
     rows, carry = [], {}
     for tr in node.iter("tr"):
         row, column = [], 0
@@ -186,8 +217,8 @@ def table_rows(node) -> list[list[str]]:
         for cell in tr.xpath("./td|./th"):
             fill()
             text, down = cell_text(cell), span(cell, "rowspan")
-            for _ in range(span(cell, "colspan")):
-                row.append(text)
+            for copy in range(span(cell, "colspan")):
+                row.append(SPANNED + text if copy else text)
                 if down > 1:
                     following[column] = (text, down - 1)
                 column += 1
@@ -195,9 +226,44 @@ def table_rows(node) -> list[list[str]]:
                     break
         fill()
         carry = following
-        if any(row):
+        if any(cell.strip(SPANNED) for cell in row):
             rows.append(row)
-    return rows
+    return fold_columns(rows)
+
+
+def fold_columns(rows: list[list[str]]) -> list[list[str]]:
+    width = max(map(len, rows), default=0)
+    columns = [[row[i] if i < len(row) else "" for row in rows] for i in range(width)]
+    folded = []
+    for column in columns:
+        if not any(cell and not cell.startswith(SPANNED) for cell in column):
+            if folded or not any(column):
+                continue  # only the tail of merged cells, or nothing at all
+        if folded and (joined := fold(folded[-1], column)):
+            folded[-1] = joined
+        else:
+            folded.append(column)
+    return [[cell.lstrip(SPANNED) for cell in row] for row in zip(*folded)] if folded else []
+
+
+def fold(left: list[str], right: list[str]) -> list[str] | None:
+    """Join a column with its neighbour when one of them only carries signs or merged tails."""
+    joined, evidence = [], False
+    for a, b in zip(left, right):
+        if not b or b.startswith(SPANNED):
+            evidence |= bool(b)
+            joined.append(a)
+        elif not a or a.startswith(SPANNED):
+            joined.append(b)
+        elif a in OPENING:
+            evidence = True
+            joined.append(a + b)
+        elif b in CLOSING:
+            evidence = True
+            joined.append(a + b if b == "%" or "(" in a else a)
+        else:
+            return None
+    return joined if evidence else None
 
 
 def split_text(text: str, limit: int, separators=("\n\n", "\n", ". ", " ")) -> list[str]:
@@ -255,6 +321,17 @@ def split_table(rows, has_header) -> list[str]:
     return [out for part in parts for out in split_text(part, MAX_TABLE_TOKENS * 4)]
 
 
+def caption_of(pending: list[str]) -> list[str]:
+    """Short lines right above a table: its name and units, e.g. "(In millions)"."""
+    lines = [line.strip() for line in "\n".join(pending[-6:]).split("\n") if line.strip()]
+    found = []
+    for line in reversed(lines[-4:]):
+        if len(line) > 140 or line.endswith((".", ";")) or line.isdigit():
+            break
+        found.append(line)
+    return found[::-1]
+
+
 def build_pieces(blocks, page_title: str) -> tuple[Piece, ...]:
     path: list[tuple[int, str]] = []
     drafts: list[tuple[str, str, str]] = []
@@ -290,9 +367,15 @@ def build_pieces(blocks, page_title: str) -> tuple[Piece, ...]:
         elif block[0] == "text":
             pending.append(block[1])
         elif isinstance(block[2], list):
+            above = caption_of(pending) if block[0] == "table" and not block[1] else []
+            named = [line for line in above if line not in heading()]
             close_section()
-            parts(block[0], block[1] or f"{block[0].title()}: {heading()}",
-                  split_table(block[2], block[3]))
+            title = f"{block[0].title()}: {heading()}"
+            if named:
+                title += " > " + ", ".join(named)
+            parts(block[0], block[1] or title,
+                  ["\n".join(["\n".join(above), "", part]) if above else part
+                   for part in split_table(block[2], block[3])])
         else:
             close_section()
             parts("chart", block[1], split_text(block[2], MAX_TOKENS))
@@ -461,6 +544,7 @@ def parse_pdf(body: bytes, stop: float) -> Document:
             cut = True
             break
         text = squeeze(clean(page.extract_text() or ""))
+        text = re.sub(r"(?<=[a-z])-[ \t]*\n(?=[a-z])", "", text)  # words broken at a line end
         if text:
             blocks += [("heading", 1, f"Page {number}"), ("text", text)]
     return Document(build_pieces(blocks, ""), None, "", truncated=cut)

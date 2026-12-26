@@ -1,0 +1,390 @@
+"""Short, exact excerpts for one query. Pure functions, no I/O.
+
+An excerpt's ID is its slice's ID plus the unit numbers it holds, e.g. table-1a2b~0-2.7, so /open can
+rebuild it from the page alone. The text is always the page's own; nothing is reworded.
+"""
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass, replace
+
+from app.context.slicing import Piece, count_tokens, one_line, shorten
+
+EXCERPT_TOKENS = 180
+WHOLE_TOKENS = 340      # slices up to this size are offered whole
+MERGED_TOKENS = 380     # a page up to this size is offered as one slice
+SMALL_PAGE = 1500       # all slices of a page up to this size are listed, when they are few
+MAX_SMALL = 6
+MAX_OUTLINE = 2
+TITLE_CHARS = 60
+TABULAR = re.compile(r"\b(?:balance sheets?|statements? of|medals?|table|standings|rankings?|"
+                     r"population|census|total|inventor(?:y|ies)|pric(?:e|es|ing)|paid|costs?|fees?|releases?)\b", re.I)
+FIGURE = re.compile(r"(?<![\d.,])(?!(?:1[89]|20)\d\d(?![\d,]))\d")  # any number but a lone year
+STOP = frozenset("a an and any are as at be by can did do does for from give had has have how i in into is it "
+                 "its last many me most much my of on or our says that the their them these they this those to "
+                 "was we were what when where which who whom whose why will with you your".split())
+SENTENCE = re.compile(r"(?<=[.!?])[\"”’')\]]*\s+(?=[\"“‘'(\[]?[A-Z0-9])")
+ABBREVIATION = re.compile(r"(?:\b(?:v|vs|no|nos|inc|corp|co|mr|mrs|ms|dr|st|u\.s|u\.\ss|f|supp|cir|id|cf|see|art|"
+                          r"sec|ed|al|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)|\b[a-z])\.$", re.I)
+
+
+CASE = re.compile(r"^.{3,90}?\bv\.? .{3,90}?(?:\(\D{0,20}\d{4}\)|\d+ (?:U\. ?S\.|F\.\S*) \d+)[,:;]?\s*")
+
+
+# Why somebody asks, not what about.
+FILLER = re.compile(r"\b(?:(?:launch|production|readiness|adoption|vendor|architecture) )?(?:review|evaluation|assessment)\b", re.I)
+VERSIONS = re.compile(r"\b(?:newest|latest|most recent|releases?|versions?|series)\b", re.I)
+OWN_WORDS = re.compile(r"\bwe (?:now |therefore |thus )?(?:hold|conclude)\b", re.I)
+SYLLABUS = re.compile(r"\W*Held\s?[:.]")  # the reporter's summary, which is not part of the opinion
+US_CITED = re.compile(r"\b\d{1,3} U\. ?S\. \d{1,4}\b")
+
+
+def core(query: str) -> str:
+    """What to look for inside a page. A case's name and citation choose the page, not the passage."""
+    query = FILLER.sub(" ", query) if terms(FILLER.sub(" ", query)) else query
+    rest = re.sub(r"\b(?:majority|dissenting|concurring) opinion\b|\b(?:RFC|PEP) ?\d+\b", " ", CASE.sub("", query))
+    return rest if len(terms(rest)) >= 3 else query
+
+
+def stem(word: str) -> str:
+    """Join related English forms: release, released; orthodox, orthodoxy; politics, political."""
+    if len(word) >= 7 and word.isalpha():
+        return word[:6]
+    for ending in ("ies", "es", "ed", "s"):
+        if word.endswith(ending) and len(word) - len(ending) >= 4 and not word.endswith("ss"):
+            base = word[:-len(ending)] + ("y" if ending == "ies" else "")
+            return base.rstrip("e")
+    return word.rstrip("e") if len(word) > 4 else word
+
+
+def terms(text: str) -> list[str]:
+    return [stem(w) for w in re.findall(r"\w+", text.casefold().replace("’", "").replace("'", ""))
+            if w not in STOP]
+
+
+SAME = {"birth": ("born",), "namesake": ("named",), "founded": ("established",)}
+MONTHS = {m: i for i, m in enumerate(
+    "jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+DATED = re.compile(r"\b(\d{4})-(\d\d)-(\d\d)\b|\b(\d{1,2}) ([A-Z][a-z]{2})[a-z]*\.?,? (\d{4})\b"
+                   r"|\b([A-Z][a-z]{2})[a-z]*\.? (\d{1,2}),? (\d{4})\b"
+                   r"|\b(\d{4})-(\d\d)\b(?!-)|\b([A-Z][a-z]{2})[a-z]*\.? (\d{4})\b")
+ENDING = re.compile(r"\b(?:end|eol|support(?:ed)?|expir\w*|until|latest|last|final)\b", re.I)
+BEFORE = re.compile(r"\b(?:previous to|before|preceding|prior to) (?:the )?(?:newest|latest|most recent|current)\b", re.I)
+AS_OF = re.compile(r"\bas of ([A-Z]?\w+ \w+,? \w+|\d{4}-\d\d-\d\d)")
+BORN = re.compile(r"\bborn\b[^.]{0,80}\b1[0-9]\d\d\b|\((?:[^()]{0,40}\b)?1[0-9]\d\d ?[–-]")
+FIRST = re.compile(r"\b(?:initial|first|original)\b", re.I)
+HELD = re.compile(r"\b(?:we|court)\b[^.]{0,40}\b(?:hold|holds|held|conclude)\b|\bit is (?:so ordered|unconstitutional)\b", re.I)
+
+
+def day_in(text: str) -> tuple[int, int, int] | None:
+    """The first unambiguous date in the text."""
+    for m in DATED.finditer(text):
+        if m[1]:
+            return int(m[1]), int(m[2]), int(m[3])
+        if m[10]:
+            if 1 <= int(m[11]) <= 12 and 1900 < int(m[10]) < 2100:
+                return int(m[10]), int(m[11]), 0
+            continue
+        if m[12]:
+            if month := MONTHS.get(m[12].lower()):
+                return int(m[13]), month, 0
+            continue
+        month = MONTHS.get((m[5] or m[7]).lower())
+        if month:
+            return (int(m[6]), month, int(m[4])) if m[5] else (int(m[9]), month, int(m[8]))
+    return None
+
+
+def as_of(query: str) -> tuple[int, int, int] | None:
+    match = AS_OF.search(query) if VERSIONS.search(query) else None  # a balance sheet also has an "as of" day
+    return day_in(match[1]) if match else None
+
+
+def units(content: str) -> list[tuple[int, int]]:
+    """(start, end) of each line; long lines are cut into sentences."""
+    found, at = [], 0
+    for line in content.split("\n"):
+        end = at + len(line)
+        if line.strip():
+            start = at
+            if len(line) > 240 and not line.startswith("|"):
+                for gap in SENTENCE.finditer(line):
+                    if not ABBREVIATION.search(line[start - at:gap.start()][-12:]):
+                        found.append((start, at + gap.start() + len(gap[0].rstrip())))
+                        start = at + gap.end()
+            found.append((start, end))
+        at = end + 1
+    return found
+
+
+def is_rows(texts: list[str]) -> bool:
+    """Tables, and statements that a PDF gives as short lines of label and numbers."""
+    if any(re.match(r"\|(?: --- \|)+$", text) for text in texts[:8]):
+        return True
+    if len(texts) > 3 and sum(text.startswith("| ") for text in texts) > .7 * len(texts):
+        return True
+    short = [t for t in texts if len(t) < 140]
+    numeric = sum(bool(re.search(r"[A-Za-z].*\d[\d,.]*\)?%?\s*$", t)) for t in short)
+    return len(texts) > 8 and len(short) > .8 * len(texts) and numeric > .4 * len(texts)
+
+
+def head_rows(texts: list[str]) -> int:
+    """How many leading units name the table, its units and its columns."""
+    for number, text in enumerate(texts[:8]):
+        if re.match(r"\|(?: --- \|)+$", text):
+            return number + 1
+    count = 0
+    for text in texts[:7]:
+        if re.search(r"[A-Za-z].*\s\$?\(?\d{1,3}(?:,\d{3})+|[A-Za-z].*\s\d+(?:\s+\d+){2,}", text):
+            break
+        count += 1
+    return min(count, 6)
+
+
+@dataclass(frozen=True)
+class Weights:
+    word: dict
+    pair: dict
+    until: tuple | None = None  # "as of" date in the query: later rows do not count
+    first: bool = False         # the query asks for initial releases
+    before: bool = False        # the one before the newest
+    marks: tuple = ()           # capitals such as LTS that a row has to carry
+    ruling: bool = False
+    holding: bool = False       # the query asks for what was held
+    birth: bool = False
+
+
+def weigh(pieces, query: str) -> Weights:
+    """Rarer on this page means more telling. Neighbouring query words count as phrases."""
+    asked = terms(query)
+    asked += [stem(w) for word, others in SAME.items() if stem(word) in asked for w in others]
+    words, pairs = Counter(), Counter()
+    for piece in pieces:
+        there = terms(f"{piece.title}\n{piece.content}")
+        words.update(set(there))
+        pairs.update(set(zip(there, there[1:])))
+    size = len(pieces) + 1
+    word = {t: math.log(1 + size / (.5 + words[t])) ** 1.3 for t in set(asked) if words[t]}
+    pair = {p: math.log(1 + size / (.5 + pairs[p])) ** 1.3
+            for p in set(zip(asked, asked[1:])) if pairs[p]}
+    return Weights(word, pair, as_of(query), bool(FIRST.search(query)),
+                   bool(BEFORE.search(query)), tuple(re.findall(r"\b(?:LTS|GA|ESR)\b", query)))
+
+
+def value(found: list[str], weights: Weights) -> float:
+    return (sum(weights.word[t] for t in set(found) if t in weights.word)
+            + 1.2 * sum(weights.pair[p] for p in set(zip(found, found[1:])) if p in weights.pair))
+
+
+def asked_by_name(text: str, weights: Weights) -> bool:
+    """Every word of the row's label is in the query, and the row has figures."""
+    label, _, rest = text.removeprefix("| ").partition(" | ")
+    if not rest and (row := re.match(r"([A-Za-z][A-Za-z ,&’'—-]*?)\s+(?:[A-Z]{1,2}\s+)?(\$?\(?\d.*)", text)):
+        label, rest = row[1], row[2]  # a PDF gives "Inventory K 1,161 1,552"
+    words = terms(label)
+    return bool(words) and all(word in weights.word for word in words) and bool(FIGURE.search(rest))
+
+
+def row_fit(text: str, weights: Weights) -> float:
+    """A row fits when its own label is what was asked for, and it has figures."""
+    label = terms(re.sub(r"\d[\d,.]*", " ", text.partition(" | ")[0] if text.startswith("| ") and
+                         re.search(r"[A-Za-z]{2}", text.partition(" | ")[0]) else text))
+    if not label:
+        return .3
+    known = sum(t in weights.word for t in label) / len(label)
+    return (.3 + .7 * known) * ((1.7 if known == 1 else 1.2) if FIGURE.search(text) else .35)
+
+
+def days_of(texts: list[str]) -> list:
+    """The day each line is about, without the columns that say when something ends."""
+    head = next((text for text, below in zip(texts, texts[1:]) if re.match(r"\|(?: --- \|)+$", below)), "")
+    names = head.split(" | ")
+
+    def day_of(text: str):
+        cells = text.split(" | ")
+        if len(names) > 1 and len(cells) == len(names):
+            text = " | ".join(cell for cell, name in zip(cells, names) if not ENDING.search(name))
+        return day_in(text)
+
+    return [day_of(text) for text in texts]
+
+
+def begun(content: str, until: tuple[int, int, int]) -> bool:
+    """Whether some row or line is dated up to that day by something other than an end date."""
+    texts = [content[a:b] for a, b in units(content)]
+    return any(day and day <= until for day in days_of(texts))
+
+
+def up_to(texts: list[str], scores: list[float], weights: Weights) -> list[float]:
+    """For "newest as of a date": the newest dated rows up to that day, first releases if asked."""
+    days = days_of(texts)
+    fits = [bool(day) and day <= weights.until and (not weights.first or bool(START.search(text)))
+            for day, text in zip(days, texts)]
+    if weights.marks and any(ok and all(m in t for m in weights.marks) for ok, t in zip(fits, texts)):
+        fits = [ok and all(m in t for m in weights.marks) for ok, t in zip(fits, texts)]
+    known = sorted({day for day, ok in zip(days, fits) if ok}, reverse=True)[weights.before:][:3]
+    if not known:
+        return scores
+    top = 40.0 - 3 * min(8, weights.until[0] - known[0][0])  # one part of a long list may only hold old ones
+    return [top - 4 * known.index(day) if ok and day in known else 0.0 for day, ok in zip(days, fits)]
+
+
+# 3.4 or 3.4.0, not 3.4.1 and not 3.4.0-rc1
+START = re.compile(r"(?<![\d.])\d+\.\d+(?:\.0)?(?![\d.]*\d)(?!-?(?:rc|preview|beta|alpha|[ab]\d))", re.I)
+
+
+def spec(numbers: list[int]) -> str:
+    runs = []
+    for number in numbers:
+        if runs and number == runs[-1][1] + 1:
+            runs[-1][1] = number
+        else:
+            runs.append([number, number])
+    return ".".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def cut(piece: Piece, chosen: str) -> Piece | None:
+    """The excerpt an ID names, or None when it does not fit this slice."""
+    if not re.fullmatch(r"\d{1,5}(?:-\d{1,5})?(?:\.\d{1,5}(?:-\d{1,5})?){0,30}", chosen):
+        return None
+    spans, parts, last = units(piece.content), [], -1
+    for run in chosen.split("."):
+        first, _, final = run.partition("-")
+        first, final = int(first), int(final or first)
+        if not last < first <= final < len(spans):
+            return None
+        parts.append(piece.content[spans[first][0]:spans[final][1]])
+        last = final
+    content = "\n".join(parts)
+    return replace(piece, slice_id=f"{piece.slice_id}~{chosen}", content=content,
+                   tokens=count_tokens(content))
+
+
+def held(weights: Weights, own: bool) -> float:
+    return (2.4 if own else 1.4) if weights.holding else 1.1
+
+
+def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
+    """(score, best short part). The score is comparable between slices of one page."""
+    texts = [piece.content[a:b] for a, b in units(piece.content)]
+    title = value(terms(piece.title), weights)
+    if not texts:
+        return 0.0, piece
+    found = [terms(text) for text in texts]
+    size = [count_tokens(text) + 1 for text in texts]
+    rows = is_rows(texts)
+    if piece.tokens <= WHOLE_TOKENS and not rows:
+        words = [t for text in found for t in text]
+        mark = value(words, weights)
+        if weights.ruling and any(HELD.search(text) for text in texts):
+            mark *= held(weights, any(OWN_WORDS.search(text) for text in texts)) if not any(SYLLABUS.match(text) for text in texts) else .5
+        if len(texts) > 15 and sum(len(text.split()) < 5 for text in texts) > .7 * len(texts):
+            mark *= .5  # a list of contents names everything and says nothing
+        return mark + .35 * title, piece
+
+    if rows:
+        head = head_rows(texts)
+        while head and sum(size[:head]) > EXCERPT_TOKENS * .6:
+            head -= 1
+        room = EXCERPT_TOKENS - sum(size[:head])
+        scores = [value(words, weights) * row_fit(text, weights) for words, text in zip(found, texts)]
+        if weights.until:
+            scores = up_to(texts, scores, weights)
+        keep, covered = [], Counter()
+        for i in sorted(range(head, len(texts)), key=lambda i: (-scores[i], i)):
+            if scores[i] <= 0:
+                break
+            if keep and scores[i] < .3 * scores[keep[0]] and (weights.until or not asked_by_name(texts[i], weights)):
+                continue
+            if size[i] <= room:
+                keep.append(i)
+                room -= size[i]
+                covered.update(found[i])
+        # Rows right around the best match show what it belongs to.
+        around = [keep[0] - 1, keep[0] + 1] if keep and not weights.until else [] if keep else range(head, len(texts))
+        for i in around:
+            if head <= i < len(texts) and i not in keep and size[i] <= room:
+                keep.append(i)
+                room -= size[i]
+        numbers = sorted({*range(head), *keep})
+        best = sorted((scores[i] for i in keep), reverse=True)
+        top = value([t for i in range(head) for t in found[i]], weights)
+        score = 1.2 * sum(best[:1]) + .5 * sum(best[1:3]) + .5 * top
+        if piece.tokens <= WHOLE_TOKENS and not weights.until:
+            return score + .35 * title, piece
+    else:
+        best, numbers = (-1.0, 0), [0]
+        for start in range(len(texts)):
+            used, words = 0, []
+            for end in range(start, len(texts)):
+                if used + size[end] > EXCERPT_TOKENS and used:
+                    break
+                used += size[end]
+                words += found[end]
+                mark = value(words, weights)
+                if weights.birth and any(BORN.search(texts[i]) for i in range(start, end + 1)):
+                    mark = mark * 1.3 + 4
+                if weights.ruling and any(HELD.search(texts[i]) for i in range(start, end + 1)):
+                    mark *= held(weights, any(OWN_WORDS.search(texts[i]) for i in range(start, end + 1)))
+                if weights.ruling and any(SYLLABUS.match(texts[i]) for i in range(start, end + 1)):
+                    mark *= .4
+                if (mark, -used) > best:
+                    best, numbers = (mark, -used), list(range(start, end + 1))
+        # Use what is left of the budget on the sentences around it.
+        used = sum(size[i] for i in numbers)
+        limit = EXCERPT_TOKENS * (1.2 if weights.ruling else .65)  # a holding needs its reasons
+        grew = True
+        while grew:
+            grew = False
+            for i in (numbers[-1] + 1, numbers[0] - 1):
+                if 0 <= i < len(texts) and used + size[i] <= limit:
+                    numbers = sorted([*numbers, i])
+                    used += size[i]
+                    grew = True
+        score = best[0]
+    part = cut(piece, spec(numbers)) if len(numbers) < len(texts) else None
+    return score + .35 * title, part or piece
+
+
+def outline(pieces: tuple[Piece, ...], query: str, complete: bool = False) -> tuple[list[Piece], bool]:
+    """Best first, and whether anything was left out. With complete=True a small page is not shortened."""
+    ruling = bool(CASE.match(query))
+    holding = bool(re.search(r"\bh[oe]ld(?:s|ing)?\b|\bconclu", query, re.I))
+    query = core(query)
+    weights = replace(weigh(pieces, query), ruling=ruling, holding=holding,
+                      birth=bool(re.search(r"\bbirth|\bborn\b", query)))
+    small = sum(piece.tokens for piece in pieces) <= SMALL_PAGE
+    # A page of prices or limits is opened for its figures, also when the query only names the product.
+    named = " ".join(piece.title for piece in pieces[:4])
+    figures = re.search(r"\b(?:pricing|quotas?|limits)\b", named, re.I)
+    tabular = bool(TABULAR.search(query) or figures)
+    opinion = next((place for place, piece in enumerate(pieces) if weights.ruling and re.search(
+        r"\bdelivered the opinion of the court\b", piece.content, re.I)), 0)
+    scored = []
+    for place, piece in enumerate(pieces):
+        score, part = excerpt(piece, weights)
+        if tabular and (piece.kind == "table" or "Page " == piece.title[:5] and is_rows(
+                [piece.content[a:b] for a, b in units(piece.content)])):
+            score *= 1.9  # figures are asked for, and rows hold them
+            if not weights.until and any(asked_by_name(line, weights) for line in part.content.split("\n")):
+                score *= 1.5
+        if figures and re.search(r"[$€£]\s?\d", part.content) and "pricing" in figures[0].lower():
+            score = (score * 1.3 + 4) * (1.8 if place < 6 else 1)  # the main prices come first
+        if figures and place < 20 and part.kind == "table" and FIGURE.search(part.content):
+            score += 6
+        if not small and part.tokens < 25 and part.kind == "section" or re.search(r"\[Page\]", part.content[:300]):
+            score *= .4  # a bare heading, or the running head of a printed page
+        if place < opinion:
+            score *= .4  # the summary before the opinion is not the ruling's own words
+        scored.append((-score, place, piece if small and complete else part))
+    scored.sort(key=lambda row: row[:2])
+    ranked = [piece for _, _, piece in scored]
+    if small and len(ranked) <= MAX_SMALL:
+        return ranked, False
+    top = -scored[0][0] if scored else 0
+    chosen = [piece for (score, _, _), piece in zip(scored[:MAX_OUTLINE], ranked) if -score >= .6 * top]
+    return chosen, True
+
+
+def short_title(piece: Piece) -> str:
+    return shorten(one_line(piece.title), TITLE_CHARS)

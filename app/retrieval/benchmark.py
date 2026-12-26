@@ -8,10 +8,22 @@ from lxml import etree, html
 
 from app.context import account as accounts
 from app.context import fetch as web
+from app.context.slicing import as_day
 from app.contracts import Account, Error, ErrorReply, unsupported
 from app.core.security import Blocked
 from app.retrieval.discovery import SearchCandidate
 from app.retrieval.roles import coverage, role_terms
+
+
+def _token(origin: str) -> str:
+    """The run's code in <site>-<token>.sites.hack.produck.dev."""
+    return urlsplit(origin).hostname.partition(".")[0].rpartition("-")[2]
+
+
+def _sister(origin: str, url: str) -> bool:
+    """Results live on other test sites of the same run, which share its token."""
+    other = accounts.origin_of(url)
+    return bool(other) and _token(other) == _token(origin)
 
 
 def _same_site(origin: str, url: str) -> str:
@@ -70,7 +82,7 @@ def _search_form(root, page_url, query):
         values = [(n.name, n.value or "") for n in inputs if n.type == "hidden" and n.name != field.name]
         encoded = urlencode([*values, (field.name, query)])
         action = urljoin(page_url, form.get("action") or page_url)
-        method = (form.get("method") or "").lower()
+        method = (form.get("method") or "get").lower()  # the HTML default
         if method == "get":
             return urlsplit(action)._replace(query=encoded, fragment="").geturl(), None
         encoding = "application/x-www-form-urlencoded"
@@ -138,7 +150,9 @@ def _parse(page, query, submit):
             continue
         group = next(link.iterancestors("article", "li"), None)
         snippet = " ".join(group.text_content().split())[:1500] if group is not None else None
-        rows.append(dict(url=link.get("href"), title=text, snippet=snippet))
+        times = group.xpath(".//time/@datetime") if group is not None else []
+        rows.append(dict(url=link.get("href"), title=text, snippet=snippet,
+                         date=times[0] if len(times) == 1 else None))
     return None, rows
 
 
@@ -150,12 +164,12 @@ def _candidates(rows, page, query, origin):
             continue
         try:
             url = urljoin(page.url, row["url"])
-            if accounts.origin_of(url) != origin or url == page.url:
+            if not _sister(origin, url) or url == page.url:
                 continue
             title, snippet = row.get("title"), row.get("snippet")
             score = coverage(terms, f"{title or ''} {snippet or ''}")
             candidates.append(SearchCandidate(url=url, title=title, snippet=snippet,
-                                              relevance_score=score))
+                                              relevance_score=score, date=as_day(row.get("date"))))
         except ValueError:
             continue
     return candidates

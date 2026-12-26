@@ -12,12 +12,18 @@ Discovery keeps the provider order and original SearchCandidate.relevance_score.
 
 Missing key or unavailable provider returns unsupported. Destination denials, redirects and authentication denials return blocked. Timeouts, rate limits, other service failures and malformed responses return internal without upstream details.
 
-## Seeded discovery (offline verification only)
+## Reading pages before listing them
+
+/find reads up to 10 leading candidates within 7 seconds, drops pages that refuse access and orders the rest by how well their own text answers the query. It lists at most 3 with short reasons, because every byte counts as reply tokens. Pages read here are cached, so /inspect is quick. Official hosts are preferred, social and homework sites are pushed down, and for a court case the ruling itself comes before pages about it. Wikipedia search is a second, optional public source. It is skipped for filings, rulings, release notes and pricing. For a cited US ruling, the places that publish its text are worked out from the citation and read like any other candidate. Pages that sell rankings for a commission or say they are out of date are pushed down; first-hand tests move up when a test is asked for.
+
+## Seeded discovery
+
+First live run, 26 Dec: the supplied page has a GET form with one text field. Its results are on sister sites of the same run, <site>-<token>.sites.hack.produck.dev with the same token, so candidates may come from any site with that token and from nowhere else. Results carry a date in a time element, which is used. A form without a method is submitted as GET, the HTML default.
 
 The [organizer guide](https://hack.produck.dev/flame/benchmark/#contract) identifies the test sites and supplied search URL. It does not specify a parameter name, submission method or response schema. The cases below describe supported fixtures. Actual site compatibility is pending an authorized URL.
 
-- Read the supplied HTTPS test-site URL directly. Never append a guessed parameter, probe paths, or fall back to public search. Use context DNS checks, address pinning, body limits and session handling. Search targets, redirects and candidates stay on the supplied origin.
-- HTML submission requires an explicit GET or POST method, a search control or search form, and one identifiable named input. Keep hidden fields. POST uses URL-encoded forms. A direct HTML listing can supply links without another submission.
+- Read the supplied HTTPS test-site URL directly. Never append a guessed parameter, probe paths, or fall back to public search. Use context DNS checks, address pinning, body limits and session handling. Search targets and redirects stay on the supplied origin.
+- HTML submission requires a GET or POST form, a search control or search form, and one identifiable named input. Keep hidden fields. POST uses URL-encoded forms. A direct HTML listing can supply links without another submission.
 - A limited [OpenAPI 3](https://spec.openapis.org/oas/v3.1.0.html#operation-object) description at the supplied URL can declare a single search operation (operationId search), a literal path and either one string query parameter for GET or one string property in a JSON object for POST. No server overrides, references or undocumented action fields. No specification URL is guessed.
 - JSON listing fixtures contain an array or a results array of URL records with optional title and snippet. Search term coverage supplies local relevance. Unknown JSON shapes fail without probing. JavaScript-only interfaces and undeclared form methods cannot be submitted automatically.
 - For authorized validation, compare the actual interface with these cases, check the returned document URL through inspect and open, and record only redacted observations. No live benchmark call has been made.
@@ -55,3 +61,11 @@ Baseline ranking passed 58 retrieval tests and 110 tests overall. Coverage inclu
 The fictional adapter remains test-only. Both slots have fixture coverage. Produck personal workflow search found no match, network workflow search returned HTTP 503 capture_only and theme draw was unavailable. No further retries.
 
 Shared startup tests previously showed intermittent httpx.ConnectTimeout. Coordinate any retry adjustment on main.
+
+## After practice run 4 (17 of 55)
+
+- An "as of" day only means "newest version up to that day" when the query is about releases or versions.
+- Official means the project's own host (`ruby-lang`, `djangoproject`), not any host that starts with a query word.
+- Drafts, numbered mirrors, other languages, documentation of other versions and reports of another year rank lower.
+- `citations.py` adds the page where a well-known project lists its own releases. It holds addresses only, no answers.
+- Wikipedia is also searched for the name in the query, and titles that share no word with it are dropped.

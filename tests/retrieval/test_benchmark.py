@@ -36,7 +36,7 @@ def test_form_to_inspect_to_open(web):
       <article><a href="/guide">Threads</a><p>Red cotton</p></article></main>"""
     web[HOST + "/guide"] = ARTICLE
     result = find()
-    assert "Search term coverage" in result["results"][0]["why"]
+    assert "match" in result["results"][0]["why"]
     url = result["results"][0]["url"]
     assert url == HOST + "/guide"
     first = inspect(url, "cotton threads red")["outline"][0]
@@ -44,7 +44,8 @@ def test_form_to_inspect_to_open(web):
     assert opened["slice_id"] == first["slice_id"]
     assert opened["kind"] == first["kind"]
     assert "Use cotton." in opened["content"]
-    assert [u for u, _ in web["seen"]] == [SEARCH, target, url]
+    # The results are read once, by /find; /inspect and /open reuse that.
+    assert [u for u, _ in web["seen"]] == [SEARCH, target, url, HOST + "/yarn"]
 
 
 def test_post_declared_search_only(web):
@@ -64,7 +65,7 @@ def test_supplied_url_and_same_origin_only(web):
     ]}).encode(), "application/json")
     reply = find()
     assert [item["url"] for item in reply["results"]] == [HOST + "/doc"]
-    assert [u for u, _ in web["seen"]] == [SEARCH]
+    assert [u for u, _ in web["seen"]] == [SEARCH, HOST + "/doc"]
 
 
 def test_no_invented_search_field(web):
@@ -97,7 +98,9 @@ def test_account_isolation(web, caplog):
                        login_url=HOST + "/login")
     reply = find(account=credentials)
     assert reply["results"]
-    assert web["seen"][-1][1].headers["cookie"] == "sid=cookie-marker"
+    sent = {url: request.headers.get("cookie") for url, request in web["seen"]}
+    assert sent[SEARCH] == "sid=cookie-marker"
+    assert sent[HOST + "/doc"] is None  # checking a result never uses the account
     assert "marker" not in caplog.text + str(reply)
     find()
     assert "cookie" not in web["seen"][-1][1].headers
@@ -122,7 +125,7 @@ def test_explicit_openapi_search(web, method):
     target = HOST + "/catalogue" + ("?needle=red+%26+blue" if method == "get" else "")
     web[target] = json_page({"results": [{"title": "Blue cotton", "url": "/guide"}]})
     assert find("red & blue")["results"][0]["url"] == HOST + "/guide"
-    assert [u for u, _ in web["seen"]] == [SEARCH, target]
+    assert [u for u, _ in web["seen"]] == [SEARCH, target, HOST + "/guide"]
     req = web["seen"][1][1]
     assert req.method == method.upper()
     if method == "post":
@@ -131,7 +134,6 @@ def test_explicit_openapi_search(web, method):
 
 
 @pytest.mark.parametrize("page", [
-    '<form action="/unconfirmed"><input type=search name=term></form>',
     '<form action="/unconfirmed" method=delete><input type=search name=term></form>',
     '<form action="/unconfirmed" method=post><input type=search name=a><input type=search name=b></form>',
 ])
@@ -150,3 +152,19 @@ def test_never_probe_undocumented_json(web, document):
     web[SEARCH] = json_page(document)
     assert find()["error"]["code"] == "internal"
     assert [u for u, _ in web["seen"]] == [SEARCH]
+
+
+def test_form_without_method_is_get(web):
+    web[SEARCH] = '<form action="/lookup"><input type=search name=q></form>'
+    web[HOST + "/lookup?q=yarn"] = "<ol><li><a href='/doc'>Yarn</a></li></ol>"
+    assert find("yarn")["results"][0]["url"] == HOST + "/doc"
+
+
+def test_results_on_sister_sites_of_the_same_run(web):
+    shop, other = HOST.replace("fabric", "shop"), HOST.replace("123", "999")
+    web[SEARCH] = f"""<ol><li><a href="{shop}/doc">Yarn</a>
+        <time datetime="2024-02-22">22 February 2024</time><p>Red</p></li>
+        <li><a href="{other}/leak">Yarn</a></li><li><a href="https://evil.example/">Yarn</a></li>
+        <li><a href="http://shop-123.sites.hack.produck.dev/plain">Yarn</a></li></ol>"""
+    results = find("yarn")["results"]
+    assert [(r["url"], r["date"]) for r in results] == [(shop + "/doc", "2024-02-22")]

@@ -21,6 +21,10 @@ MAX_OUTLINE = 2
 TITLE_CHARS = 60
 TABULAR = re.compile(r"\b(?:balance sheets?|statements? of|medals?|table|standings|rankings?|"
                      r"population|census|total|inventor(?:y|ies)|pric(?:e|es|ing)|paid|costs?|fees?|releases?)\b", re.I)
+SHARE = re.compile(r"\b(?:share|proportion|fraction|ratio|percentage|percent of)\b", re.I)
+TOTAL_ROW = re.compile(r"^\s*\|?\s*(?:grand total|total|overall|all (?:regions|areas|categories))\s*\|", re.I)
+QUALIFIER = re.compile(r"\b(?:except(?:ions?)?|exempt(?:ions?|ed)?|unless|excluding|only if|"
+                       r"does not apply|subject to|provided that|however|waived)\b", re.I)
 FIGURE = re.compile(r"(?<![\d.,])(?!(?:1[89]|20)\d\d(?![\d,]))\d")  # any number but a lone year
 STOP = frozenset("a an and any are as at be by can did do does for from give had has have how i in into is it "
                  "its last many me most much my of on or our says that the their them these they this those to "
@@ -219,6 +223,7 @@ class Weights:
     ruling: bool = False
     holding: bool = False       # the query asks for what was held
     birth: bool = False
+    share: bool = False
     standard: bool = False      # the query cites an RFC: rules there run over several sentences
     event: re.Pattern | None = None  # "year opened": a sentence with that verb and a year
     since: str = ""             # the first year of such a sentence, when the query asks for a founding
@@ -397,11 +402,22 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
         if weights.until:
             scores = up_to(texts, scores, weights)
         keep = []
-        for i in sorted(range(head, len(texts)), key=lambda i: (-scores[i], i)):
-            if scores[i] <= 0:
-                break
-            if keep and scores[i] < .4 * scores[keep[0]] and (weights.until or not asked_by_name(texts[i], weights)):
-                continue
+        ranked = sorted(range(head, len(texts)), key=lambda i: (-scores[i], i))
+        # Reserve the denominator immediately after the best match. Retaining
+        # it for context should not increase the table's relevance score.
+        denominator = None
+        if weights.share and not weights.until and ranked and scores[ranked[0]] > 0:
+            denominator = next((i for i in reversed(range(head, len(texts)))
+                                if TOTAL_ROW.match(texts[i]) and FIGURE.search(texts[i])), None)
+            if denominator is not None and denominator != ranked[0]:
+                ranked.remove(denominator)
+                ranked.insert(1, denominator)
+        for i in ranked:
+            if i != denominator:
+                if scores[i] <= 0:
+                    break
+                if keep and scores[i] < .4 * scores[keep[0]] and (weights.until or not asked_by_name(texts[i], weights)):
+                    continue
             # A wide matching row is indivisible. Keep its column names
             # and the complete row even if it exceeds the soft target.
             if not keep or size[i] <= room:
@@ -418,6 +434,8 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
         best = sorted((scores[i] for i in keep), reverse=True)
         top = value([t for i in range(head) for t in found[i]], weights)
         score = 1.2 * sum(best[:1]) + .5 * sum(best[1:3]) + .5 * top
+        if weights.share and piece.kind == "table" and not weights.until and piece.tokens <= EXCERPT_TOKENS:
+            return score + .35 * title, piece
         level = sum(scores[i] >= .8 * scores[keep[0]] for i in range(head, len(texts))) if matched else 0
         # When most rows fit equally well, the question is about all of them.
         if piece.tokens <= (WHOLE_TOKENS if not matched or level > .5 * (len(texts) - head)
@@ -452,6 +470,19 @@ def excerpt(piece: Piece, weights: Weights) -> tuple[float, Piece]:
         # budget with unrelated neighbours. Opinions may need more context.
         used = sum(size[i] for i in numbers)
         limit = EXCERPT_TOKENS * (1.2 if weights.ruling else .65)  # a holding needs its reasons
+        # Include nearby qualifications with the intervening source text intact.
+        if body and not weights.ruling and not weights.standard:
+            for step in (1, -1):
+                edge = numbers[-1] if step == 1 else numbers[0]
+                for distance in (2, 1):
+                    end = edge + step * distance
+                    if 0 <= end < len(texts) and QUALIFIER.search(texts[end]):
+                        extra = list(range(edge + step, end + step, step))
+                        cost = sum(size[i] for i in extra)
+                        if used + cost <= EXCERPT_TOKENS:
+                            numbers = sorted(numbers + extra)
+                            used += cost
+                            break
         grew = True
         while grew:
             grew = False
@@ -475,7 +506,7 @@ def outline(pieces: tuple[Piece, ...], query: str, complete: bool = False) -> tu
     if not VERSIONS.search(query):
         query = temporal.AS_OF.sub(" ", query)
     weights = replace(weigh(pieces, query), ruling=ruling, holding=holding, event=event_in(query),
-                      standard=standard,
+                      standard=standard, share=bool(SHARE.search(query)),
                       since=first_year(pieces, query, event_in(query)),
                       birth=bool(re.search(r"\bbirth|\bborn\b", query)))
     small = sum(piece.tokens for piece in pieces) <= SMALL_PAGE

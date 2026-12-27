@@ -48,7 +48,7 @@ The query stays intact in FindRequest. Discovery derives one primary query. Know
 
 The local rules cover costs, integration constraints, access controls, privacy, contract obligations, purchasing, reliability and troubleshooting. Each need has independent groups of cues. Two groups saturate the score. Repeating a single cue cannot do that. Known-role scoring uses the substance of the decision instead of requiring a job title. This is a small rule-based vocabulary and can miss unfamiliar roles, paraphrases and other languages.
 
-SAARAM_RANKING_JSON accepts role_title_weight (0.12), role_snippet_weight (0.08) and role_passage_weight (0.24). Setting all three to zero disables those bonuses. Page checks use the subject separately from discovery hints. They consider the best excerpt and up to eight short section samples already in memory, rewarding the strongest individual section only on a subject match. Trust stays separate. No additional paid requests or remote models.
+SAARAM_RANKING_JSON accepts role_title_weight (0.12), role_snippet_weight (0.08) and role_passage_weight (0.24). Setting all three to zero disables those bonuses. Page checks use the subject separately from discovery hints. They check the best excerpt and overlapping windows across cached sections until a full role match or the verification deadline, rewarding the strongest local evidence only on a subject match. Trust stays separate. No additional paid requests or remote models.
 
 ## Offline retrieval improvements
 
@@ -146,3 +146,9 @@ On 34 public facts in saved pages the first result held the fact 27 times on mai
 ## Practice run 9: 23 of 55
 
 Best so far. Four questions got no reply because the connection to the benchmark dropped twice; three of them passed in run 8.
+
+## Regression checks on main at a54ba7e
+
+Five offline cases failed before the repairs. Both listing orders now recover role evidence buried beyond section eight. A matching heading can establish the subject for a duration expressed in the body. Excerpts keep nearby exceptions and share calculations retain an explicit total from the same table slice. No totals are inferred.
+
+All 47 targeted tests and all 336 repository tests passed. No official run was started. These fictional cases cannot identify which questions were affected by the connection drops in run 9.

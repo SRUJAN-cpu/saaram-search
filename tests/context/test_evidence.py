@@ -93,3 +93,26 @@ def test_buried_table_row_retains_caption_units_across_parts(web):
     content = open_(first["slice_id"])["content"]
     assert "Readings in millivolts" in content
     assert "| Gauge | Peak |" in content and "| Gauge 592 | 592.25 |" in content
+
+
+def test_exception_two_sentences_after_price_is_still_in_the_excerpt(web):
+    filler = "Maintenance logs are archived each week. " * 8
+    claim = "The Juniper permit costs 50 credits. Payment is due on arrival. Residents are exempt."
+    web[SITE] = f"<p>{filler}{claim} {filler}</p>"
+    first = inspect(query="Juniper permit costs and local exceptions")["outline"][0]
+    assert claim in open_(first["slice_id"])["content"]
+    assert first["tokens"] <= 180
+
+
+def test_share_keeps_denominator_even_when_query_does_not_say_total(web):
+    for count in (14, 65):
+        url = SITE + str(count)
+        rows = "".join(f"<tr><td>Area {i}</td><td>{i}.5</td></tr>" for i in range(count))
+        total = count * count / 2 + 60
+        web[url] = ("<table><tr><th>Location</th><th>Volume (L)</th></tr>" + rows +
+                    "<tr><td>Juniper</td><td>42</td></tr><tr><td>Oak</td><td>18</td></tr>"
+                    f"<tr><td>Grand total</td><td>{total}</td></tr></table>")
+        first = inspect(url, "Juniper share of overall volume")["outline"][0]
+        content = open_(first["slice_id"], url)["content"]
+        assert "Volume (L)" in content and "| Juniper | 42 |" in content
+        assert f"| Grand total | {total} |" in content and first["tokens"] <= 180

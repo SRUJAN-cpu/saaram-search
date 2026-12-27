@@ -98,6 +98,12 @@ SUBPAGE = {"pricing billing": re.compile(r"/pricing/?$"), "technical limits": re
 ENGLISH = re.compile(r"//[^/]+/(?:en(?:-[a-z]{2})?|us|uk)/", re.I)
 
 
+DURATION_QUERY = re.compile(r"\b(?:duration|validity|how long|valid for|term length)\b", re.I)
+DURATION_VALUE = re.compile(
+    r"\b(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirty|sixty|ninety|a|an)[ -](?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b", re.I)
+
+
 def judge(snapshot, found: Found, query: str, target: str | None) -> tuple[float, str, str, temporal.Timing] | None:
     """(score, full passage, supporting body, version timing), or None when the page is no use to a reader without an account."""
     pieces = snapshot.document.pieces
@@ -128,7 +134,12 @@ def judge(snapshot, found: Found, query: str, target: str | None) -> tuple[float
         if first == best[0].title.rsplit(" > ", 1)[-1]:
             body = rest.lstrip()
     if asked and best and not share(body, asked):
-        score -= .4
+        # A subject heading can introduce an answer expressed entirely in units.
+        # A navigation link or a heading without a value still loses credit.
+        duration = (DURATION_QUERY.search(query) and share(best[0].title, asked) >= .5
+                    and DURATION_VALUE.search(body[:400]))
+        if not duration:
+            score -= .4
     if focus.CASE.match(query):
         # The ruling itself, not a page or a later case that mentions it.
         name = focus.terms(query[:len(query) - len(focus.CASE.sub("", query))])
@@ -222,8 +233,8 @@ async def verify(query: str, candidates: list[Found], *, keep_locked: bool = Fal
         time.monotonic() + max(0.0, deadline.current.get().remaining() - 3))
 
 
-def passage_evidence(item: Found, query: str, passage: str, page) -> tuple[float, str, str]:
-    """Check a bounded set of sections on a page that covers the subject."""
+def passage_evidence(item: Found, query: str, passage: str, page, stop: float) -> tuple[float, str, str]:
+    """Look for a local cluster of role evidence on an on-topic page."""
     fallback = (0.0, "", passage)
     if not item.intent or not item.intent.needs or not item.passage_weight:
         return fallback
@@ -233,10 +244,22 @@ def passage_evidence(item: Found, query: str, passage: str, page) -> tuple[float
     if share(subject, focus.terms(query)) < .25:
         return fallback
 
-    # Score sections separately. A word in a footer cannot complete a match in the lead.
-    sections = [passage[:2400], *(piece.content[:700] for piece in pieces[:8])]
+    def sections():
+        yield passage[:2400]
+        # Overlap covers phrases crossing a window boundary. The verification
+        # deadline and page-size check also bound work on long documents.
+        for piece in pieces:
+            if time.monotonic() >= stop:
+                return
+            for start in range(0, len(piece.content), 900):
+                text = piece.content[start:start + 1050]
+                if any(facet.search(text) for need in item.intent.needs for facet in need.facets):
+                    yield text
+                if start + 1050 >= len(piece.content):
+                    break
+
     strongest = fallback
-    for text in sections:
+    for text in sections():
         score, hint = item.intent.match(text)
         if item.passage_weight * score > strongest[0]:
             strongest = (item.passage_weight * score, hint, text)
@@ -279,7 +302,7 @@ def order(query: str, items: list[Found], pages: list, keep_locked: bool = False
             poor.append((base, -place, item))
         else:
             score, passage, body, status = fit
-            bonus, need, evidence = passage_evidence(item, query, passage, page)
+            bonus, need, evidence = passage_evidence(item, query, passage, page, stop)
             if not status.start and item.window and any(w.code == "outdated" for w in page.warnings):
                 base -= 2 * item.freshness_weight
             authority = assess(page.document, item.result.url, item.result.trust)

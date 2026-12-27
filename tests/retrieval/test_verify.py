@@ -285,3 +285,31 @@ def test_wikipedia_is_left_alone_after_it_asks_us_to_slow_down(web, results, mon
     find()
     assert [address for address, _ in web["seen"]].count(url) == 1
     monkeypatch.setattr(wikipedia, "_paused_until", 0.0)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_role_evidence_after_eight_sections_survives_listing_order(web, results, reverse):
+    intro = "<h1>Orchid Cloud</h1><p>Orchid Cloud provides shared services for teams worldwide.</p>"
+    chapters = "".join(f"<h2>Chapter {n}</h2><p>Background on regional installations.</p>" for n in range(10))
+    for key, text in [
+        ("a", "Records are encrypted at rest. Only signed tokens can access tenant data."),
+        ("b", "Monthly pricing is $18 per seat. Additional usage is billed per unit."),
+    ]:
+        add(web, results, f"https://fixture.example/{key}", intro + chapters +
+            "<h2>Policy</h2><p>" + "Additional notes. " * 45 + text + "</p>", .86)
+    if reverse:
+        results.reverse()
+    for role, expected in [("Finance", "b"), ("Security", "a")]:
+        first = find("Orchid Cloud", role=role)[0]
+        assert first["url"].endswith("/" + expected)
+
+
+def test_duration_in_body_can_rely_on_subject_in_heading(web, results):
+    for key, title, body, score in [
+        ("permit", "Harbor permit duration", "Valid for twelve months from the day of issue. Renewal must be requested in writing.", .88),
+        ("index", "Harbor guide", "Harbor permit information is available from our help desk. Visit the directory.", .79),
+    ]:
+        url = "https://fixture.example/" + key
+        web[url] = f"<h1>{title}</h1><p>{body}</p>"
+        results.append(SearchCandidate(url=url, title=title, relevance_score=score))
+    assert find("Harbor permit duration")[0]["url"].endswith("/permit")

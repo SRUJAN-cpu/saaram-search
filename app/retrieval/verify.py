@@ -11,7 +11,9 @@ from app.context import focus, temporal
 from app.context import service as context
 from app.contracts import Result
 from app.core import deadline
+from app.retrieval import citations
 from app.retrieval.authority import Evidence, assess
+from app.retrieval.people import plain
 from app.retrieval.ranking import freshness_signal, historical
 from app.retrieval.roles import Intent
 
@@ -20,6 +22,10 @@ CHECKED = 10          # candidates read per request
 SECONDS = 7.0
 HUGE = 3_000_000     # bytes of text; judging such a page takes too long
 RESERVE_SECONDS = 6.0  # for judging the pages and replying
+# Posts, homework answers and uploads: rarely the source of a fact.
+WEAK = re.compile(r"(?:^|\.)(?:linkedin|youtube|facebook|instagram|threads|reddit|quora|scribd|chegg|brainly|"
+                  r"coursehero|studocu|numerade|cliffsnotes|collegesidekick|huggingface|pinterest|tiktok|x|"
+                  r"twitter|medium|soapoperanetwork)\.\w+(?:\.\w+)?$")
 SUPERSEDED = re.compile(r"\bis not updated\b|\b(?:superseded|replaced) by\b|\bno longer (?:in force|current|maintained)\b", re.I)
 WRITES_ABOUT = re.compile(r"DocketPDF|amicus|petition|/brief|lawreview|law-review|viewcontent|casebrief|/wex/|summary/", re.I)
 BIRTH = re.compile(r"\bborn\b[^.]{0,80}\b1[0-9]\d\d\b|\([^()]{0,60}\b1[0-9]\d\d ?[–-] ?(?:[^()]{0,30}\b[12]\d\d\d)?")
@@ -50,6 +56,24 @@ class Found:
     def trust(self) -> float:
         return self.authority.trust if self.authority else self.result.trust
 
+    def official(self, query: str) -> bool:
+        """The host belongs to what is asked about, or is a government or court.
+
+        This only moves the rank. It never touches trust, which rests on the page alone."""
+        host = (urlsplit(self.result.url).hostname or "").lower()
+        name = re.sub(r"\.(?:com|co|org|net|gov|ac|edu)(?=\.\w\w$)", "", host).split(".")
+        name = name[-2] if len(name) > 1 else ""
+        asked = {w for w in re.findall(r"\w+", query.casefold()) if w not in focus.STOP}
+        if name == "rfc-editor" and "rfc" in asked or name in ("amazon", "awsstatic") and "aws" in asked and not (
+                host.startswith("builder.") or "community" in host):
+            return True
+        words = [plain(w) for w in re.findall(r"\w+", query) if len(w) > 1 and w.casefold() not in focus.STOP]
+        joined = {"".join(words[i:i + n]) for n in (2, 3) for i in range(len(words) - n + 1)}
+        if name.replace("-", "") in joined:  # golden-gate.org, musee-orsay.fr
+            return True
+        return host.endswith(".gov") or name in asked or any(
+            name.startswith(word) and SITE_OF.fullmatch(name[len(word):]) for word in asked)
+
 
 def share(text: str, asked: list[str]) -> float:
     """How much of the query, as words and neighbouring pairs, the text holds. 0 to 1."""
@@ -62,10 +86,15 @@ def share(text: str, asked: list[str]) -> float:
         len(wanted) + .7 * len(joined))
 
 
+# ruby-lang, djangoproject, nobelprize: the thing itself. Not patentcourt or cloudchipr.
+SITE_OF = re.compile(r"-?(?:s|lang|language|project|foundation|prize|docs?|inc|corp|hq|sql|status|software|js|io)")
 # Drafts, mirrors and the pages of an older version than the one that is asked about.
 COPY = re.compile(r"//(?:www\d|draft|staging|beta|dev-?docs|mirror)\.|/draft/", re.I)
 OLD = re.compile(r"/docs?/v?(\d+(?:\.\d+)*)/")
 FOREIGN = re.compile(r"[?&]hl=(?!en)|//[^/]+/(?:[a-z]{2}[-_][a-z]{2}|[a-z]{2})/", re.I)
+# How projects name the page a role needs.
+SUBPAGE = {"pricing billing": re.compile(r"/pricing/?$"), "technical limits": re.compile(r"/(?:quotas|limits|[\w-]*-limits)(?:\.html)?/?$"),
+           "access controls encryption": re.compile(r"/(?:[\w-]*security[\w-]*)(?:\.html|\.md)?/?$")}
 ENGLISH = re.compile(r"//[^/]+/(?:en(?:-[a-z]{2})?|us|uk)/", re.I)
 
 
@@ -77,7 +106,8 @@ def judge(snapshot, found: Found, query: str, target: str | None) -> tuple[float
         return None
     asked = focus.terms(query)
     short = sum(piece.tokens for piece in pieces) < 40
-    if short and share(" ".join(p.content for p in pieces), asked) < .5:
+    if short and (share(" ".join(p.content for p in pieces), asked) < .5
+                  or re.search(r"\b40[34]\b", pieces[0].content[:60])):
         return None
     best, _ = focus.outline(pieces, query)
     source = best[0].slice_id.partition("~")[0] if best else ""
@@ -113,16 +143,23 @@ def judge(snapshot, found: Found, query: str, target: str | None) -> tuple[float
             r"\d,\d{3}", best[0].content) else -.2
     if FOREIGN.search(found.result.url) and not ENGLISH.search(found.result.url) and query.isascii():
         score -= .3
+    if best and (event := focus.event_in(query)):
+        score += .4 * bool(event.search(best[0].content))
+    columns = re.findall(r"\b[A-Z]{2}\b", query)
+    if best and focus.TABULAR.search(query) and re.search(r"\bG[FA]\b", query) and not any(
+            re.search(rf"\b{column}\b", best[0].content) for column in columns):
+        score -= .3  # the column that is asked for is not there
     if COPY.search(found.result.url):
         score -= .15
     if (old := OLD.search(found.result.url)) and re.search(r"\b\d+(?:\.\d+)*\b", query) and not re.search(
             rf"\b{re.escape(old[1])}\b", query):
         score -= .25
     if best and best[0].tokens < 15 and answer < .5:
-        score -= .3
+        score -= .6
     subject = set(focus.terms(re.sub(r"\(.*?\)", "", found.result.title)))
-    if "wikipedia.org/wiki/" in found.result.url and subject and subject <= set(asked):
-        score += .3  # the article about the very thing that is asked for
+    person = re.search(r"\bbirth|\bborn\b|\bbiograph", query, re.I)  # then the place named after them is not the answer
+    if "wikipedia.org/wiki/" in found.result.url and subject and subject <= set(asked) and not person:
+        score += .5  # the article about the very thing that is asked for
     if re.search(r"\bannual report\b|\b10-?K\b", query, re.I) and re.search(
             r"10-?q|[1-4]q[_-]?\d\d|q[1-4]", found.result.url + " " + found.result.title, re.I):
         score -= .4  # a quarterly report
@@ -131,14 +168,23 @@ def judge(snapshot, found: Found, query: str, target: str | None) -> tuple[float
         (r"annual[ -]?report[ -]?(20\d\d)", f"{found.result.url} {found.result.title}")))
     if year and other and year[1] != other[1]:
         score -= .3
+    # A filing names the day it covers in its address: one of a much later year answers another question.
+    covers = re.search(r"\b(?:FY ?)?(20\d\d)\b", query)
+    filed = re.search(r"[-_a-z](20\d\d)(?:0[1-9]|1[0-2])[0-3]\d", found.result.url)
+    if covers and filed and "sec.gov" in found.result.url and int(filed[1]) - int(covers[1]) >= 2:
+        score -= .5
     until = focus.as_of(query)
+    if until and best and focus.begun(best[0].content, until) and any(found.result.url.startswith(url.rstrip("/")) for url in citations.RELEASES.values()):
+        score += .5  # where the project itself lists its releases
     if until and best and not focus.begun(best[0].content, until):
         score -= .2  # nothing dated from before the day that is asked about
     text = " ".join(piece.content for piece in pieces)[:20000]
     if not status.start and SUPERSEDED.search(text[:3000]) and not historical(query, datetime.now(timezone.utc).date()):
         score -= .4
     if re.search(r"\bbirth|\bborn\b", query) and best:
-        score += .2 * bool(BIRTH.search(best[0].content))
+        score += .2 * bool(BIRTH.search(best[0].content) or focus.LIFESPAN.search(best[0].content))
+        if "nobelprize.org" in found.result.url and re.search(r"\bBorn: \d", best[0].content):
+            score += .35
         lead = " ".join(piece.content for piece in pieces[:3])[:1500]
         score += .35 * bool(LIFE.search(lead))  # a page about the person, not one that mentions them
     if query.isascii() and best:
@@ -157,7 +203,8 @@ async def read(url: str):
             return False
 
 
-async def verify(query: str, candidates: list[Found], *, keep_locked: bool = False) -> list[tuple[float, Found]]:
+async def verify(query: str, candidates: list[Found], *, keep_locked: bool = False,
+                 seconds: float = SECONDS, unread: bool = True) -> list[tuple[float, Found]]:
     """Best first. Unusable pages are left out unless nothing else is left."""
     first = candidates[:CHECKED]
     if deadline.current.get(None) is None:  # outside a request there is no time budget to spend
@@ -167,10 +214,11 @@ async def verify(query: str, candidates: list[Found], *, keep_locked: bool = Fal
         _running.add(task)
         task.add_done_callback(_running.discard)
     if tasks:
-        limit = min(SECONDS, max(0.0, deadline.current.get().remaining() - RESERVE_SECONDS))
+        limit = min(seconds, max(0.0, deadline.current.get().remaining() - RESERVE_SECONDS))
         await asyncio.wait(tasks, timeout=limit)
+    missing = None if unread else False  # a guessed address counts only once it was read
     return await asyncio.to_thread(order, query, first, [
-        task.result() if task.done() and not task.cancelled() else None for task in tasks], keep_locked,
+        task.result() if task.done() and not task.cancelled() else missing for task in tasks], keep_locked,
         time.monotonic() + max(0.0, deadline.current.get().remaining() - 3))
 
 
@@ -205,6 +253,15 @@ def order(query: str, items: list[Found], pages: list, keep_locked: bool = False
     target = temporal.cutoff(query, today)
     for place, (item, page) in enumerate(zip(items, pages)):
         base = item.relevance + item.authority_weight * (item.result.trust - .5)
+        if WEAK.search(urlsplit(item.result.url).hostname or "") or re.search(
+                r"/(?:Talk|User|Draft|User_talk):", item.result.url):
+            base -= .3
+        elif item.official(query):
+            base += .3 if item.intent and item.intent.needs else .15
+            path = urlsplit(item.result.url).path.casefold()
+            if item.intent and any(SUBPAGE[need.hint].search(path) for need in item.intent.needs if need.hint in SUBPAGE):
+                asked = {w for w in re.findall(r"\w+", query.casefold()) if w not in focus.STOP}
+                base += .25 + .2 * bool(asked & set(re.findall(r"\w+", path)))  # that product's own page on it
         if page and page.status < 400 and page.document.date:
             item = replace(item, result=item.result.model_copy(update={"date": page.document.date}))
         age, _ = freshness_signal(item.result.date, today, item.window)
@@ -212,7 +269,8 @@ def order(query: str, items: list[Found], pages: list, keep_locked: bool = False
         if page is None or page and (page.size > HUGE or time.monotonic() > stop):
             asked = focus.terms(query)
             guess = .3 * share(f"{item.result.title}\n{item.snippet}", asked)
-            if "tile.loc.gov" in item.result.url and focus.US_CITED.search(query):
+            if focus.US_CITED.search(query) and re.search(
+                    r"//tile\.loc\.gov/|//www\.law\.cornell\.edu/supremecourt/text/", item.result.url):
                 guess = .9  # the official text, only too long to read in time
             status = temporal.timing(f"{item.result.title} {item.snippet}", target)
             guess += .4 * temporal.version_match(query, item.result.title)

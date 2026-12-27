@@ -253,7 +253,11 @@ async def load(raw: str, account: Account | None = None, scripts: bool = True) -
         stop = time.monotonic() + max(0.0, deadline.current.get().remaining() - 3)
         document = await asyncio.to_thread(parse, page, stop)
         if not scripts and needs_javascript(page, document):
-            return None
+            if looks_like_app_shell(page, document, total(document)):
+                return None
+            # The text that is there can be judged; opening the page later still runs its scripts.
+            document, _ = without_orders(document)
+            return Snapshot(time.monotonic(), 0, page.status, document, page_warnings(page, document, ""))
         page, document, note = await with_javascript(page, document, session)
         document, orders = without_orders(document)
         size = sum(len(piece.content.encode()) for piece in document.pieces)
@@ -297,7 +301,9 @@ def build_outline(snapshot: Snapshot, query: str) -> InspectReply:
     if "login_required" in {w.code for w in warnings} and sum(p.tokens for p in pieces) < 100:
         pieces = ()  # a "please sign in" notice is not the page's content
     whole = merged(replace(snapshot.document, pieces=pieces))
-    if whole and (not focus.terms(query) or
+    # A short page with a table is read as one: its text says what the rows are, and the other way round.
+    mixed = len({piece.kind == "table" for piece in pieces}) == 2
+    if whole and (not focus.terms(query) or mixed or
                   whole.tokens <= focus.FOCUSED_TOKENS and not temporal.EVENT.search(whole.content)):
         best, partial = [whole], False
     else:

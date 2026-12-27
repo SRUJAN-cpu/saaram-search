@@ -19,7 +19,7 @@ ISSUER = re.compile(r"\b(?:issued|signed|published|authorized) by\s+[\w-]+(?:\s+
 DOCS = re.compile(r"\b(?:documentation|developer guide|api reference|reference manual|release notes)\b", re.I)
 METHOD = re.compile(r"\b(?:we|i) (?:measured|tested|ran|benchmarked|timed|surveyed|collected|randomized)\b", re.I)
 DATA = re.compile(r"\b\d+(?:\.\d+)?(?:%(?!\s*(?:off|discount|saving|guaranteed))|\s*(?:ms|seconds?|samples?|participants?|trials?|"
-                  r"observations?|patients?|runs?|devices?|respondents?)\b)|\bn\s*=\s*\d+", re.I)
+                  r"observations?|patients?|runs?|jobs?|requests?|devices?|respondents?)\b)|\bn\s*=\s*\d+", re.I)
 OBSERVATION = re.compile(r"\bfor (?:a|one|two|three|several|\d+) (?:hours?|days?|weeks?|months?)\b"
                          r".{0,100}\b(?:counted|recorded|logged|tracked)\b", re.I)
 PAPER = re.compile(r"\b(?:abstract|original research|research article)\b", re.I)

@@ -424,3 +424,53 @@ def test_the_day_before_the_newest_and_no_previews():
     scores = focus.up_to(rows, [1.0] * len(rows), weights)
     assert max(range(len(rows)), key=scores.__getitem__) == 5
     assert not focus.begun("| A | End of life |\n| --- | --- |\n| 1 | 2024-01-01 |", (2025, 1, 1))
+
+
+def test_a_footnote_is_not_the_answer():
+    from app.context import focus
+    from app.context.slicing import Piece
+    note = Piece(slice_id="n", kind="section", title="References", tokens=24,
+                 content="\u2191 \"Loomia vs Weavia | Final | Cup of 2018\". Retrieved 1 May 2026.")
+    body = Piece(slice_id="b", kind="section", title="Result", tokens=30,
+                 content="Loomia beat Weavia in the final of the 2018 cup with four goals to two.")
+    best, _ = focus.outline((note, body), "2018 cup final Loomia goals")
+    assert best[0].slice_id == "b"
+
+
+def test_a_short_page_with_a_table_is_read_as_one(web):
+    rows = "".join(f"<tr><td>{n}/LC</td><td>2026-0{n}-01</td><td>Loom deposit: {n} weeks</td></tr>" for n in range(1, 8))
+    web[SITE] = ("<h1>Register of ordinances: deposits</h1><p>1 December 2026</p>"
+                 f"<table><tr><th>Ordinance</th><th>Takes effect</th><th>Summary</th></tr>{rows}</table>")
+    first = inspect(query="Loom County register of ordinances deposits")["outline"][0]
+    content = open_(first["slice_id"])["content"]
+    assert all(f"| {n}/LC |" in content for n in range(1, 8)) and "1 December 2026" in content
+
+
+def test_the_section_of_the_release_that_is_asked_for():
+    from app.context import focus
+    from app.context.slicing import Piece
+    page = tuple(Piece(slice_id=v, kind="section", title=f"loom{v}", tokens=400,
+                       content=f"loom{v} (released {day})\n" + f"Loom {v} is a major release of Loom. " * 40)
+                 for v, day in (("1.25.0", "2025-08-12"), ("1.24.1", "2025-03-04"), ("1.24.0", "2025-02-11"), ("1.23.0", "2024-08-13")))
+    ask = "Loom first stable feature series release as of March 1 2025"
+    assert focus.outline(page, "newest " + ask)[0][0].slice_id.startswith("1.24.0")
+    assert focus.outline(page, "previous to newest " + ask)[0][0].slice_id.startswith("1.23.0")
+
+
+def test_the_opening_of_a_biography_answers_a_birth_question():
+    from app.context import focus
+    from app.context.slicing import Piece
+    lead = Piece(slice_id="a", kind="section", title="Ada Weaver", tokens=60, content=(
+        "Ada Weaver (/ˈwiːvə/ WEE-və; [2] Loomish: Åda (Å), April 26, 1817 – May 16, 1919) was an engineer from Leeds. "
+        "She built bridges and towers in four countries."))
+    links = Piece(slice_id="b", kind="section", title="Works", tokens=700, content=(
+        "- Loom Tower engineer biography\n" * 60 + "- Tower named for the engineer: a biography (1912)"))
+    best, _ = focus.outline((lead, links, links, links), "biography birth year of the engineer the Loom Tower is named for")
+    assert "April 26, 1817" in best[0].content
+
+
+def test_the_day_of_a_release():
+    from app.context import focus
+    table = "| Date | Version |\n| --- | --- |\n| 2025-05-29 | 3.50.0 |"
+    assert focus.dated(table, (2025, 6, 1)) == "2025-05-29"
+    assert focus.dated("| Version | Date |\n| --- | --- |\n| Go 1.24 | 2025-02 |", (2025, 6, 1)) is None
